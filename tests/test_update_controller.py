@@ -1,5 +1,6 @@
 import unittest
 
+from src.core_manager import CoreManager
 from src.update_controller import UpdateController
 
 
@@ -80,6 +81,24 @@ class UpdateControllerTests(unittest.TestCase):
             run_async=run_async or (lambda target: target()),
         )
         return controller, manager, logs, notices, installed
+
+    def test_yatori_rollback_uses_a_separate_one_time_token_and_stops_before_install(self):
+        running = {"yatori": True}
+        controller, manager, *_ = self.make_controller(running=running)
+        target = CoreManager.YATORI_ROLLBACK_TARGET
+        manager.local_versions = {"yatori": "v3.0.0-beta.2"}
+        manager.get_yatori_release_by_tag = lambda tag: {"version": tag, "asset_name": "core.zip"}
+        controller.stop_core = lambda name: running.pop(name)
+        update_token = controller.prepare_yatori_update_confirmation()["updateDialog"]["confirmationToken"]
+        result = controller.prepare_yatori_rollback_confirmation()["rollbackDialog"]
+        self.assertEqual(result["currentVersion"], "v3.0.0-beta.2")
+        self.assertEqual(result["targetVersion"], target)
+        self.assertFalse(controller.install_yatori_rollback_confirmed_async(update_token))
+        self.assertTrue(controller.install_yatori_rollback_confirmed_async(result["confirmationToken"]))
+        self.assertEqual(running, {})
+        self.assertFalse(controller.install_yatori_rollback_confirmed_async(result["confirmationToken"]))
+        self.assertEqual(manager.installed, [("yatori", target)])
+        self.assertEqual(controller.install_progress_snapshot()["operation"], "rollback")
 
     def test_yatori_update_confirmation_does_not_install_until_confirmed(self):
         controller, manager, _logs, _notices, installed = self.make_controller()

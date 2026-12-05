@@ -78,6 +78,7 @@ class WebOnlyLauncherTests(unittest.TestCase):
     def test_frontend_api_calls_exist_on_web_bridge(self):
         project_root = Path(launcher_module.__file__).resolve().parent
         frontend = (project_root / "web" / "app.js").read_text(encoding="utf-8")
+        frontend += (project_root / "web" / "onboarding.js").read_text(encoding="utf-8")
         called_methods = set(re.findall(r"apiCall\(['\"]([a-z_]+)['\"]", frontend))
         called_methods.update(re.findall(r"\bapi\.([a-z_]+)\(", frontend))
         bridge_methods = {

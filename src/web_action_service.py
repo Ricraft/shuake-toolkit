@@ -107,6 +107,11 @@ class WebActionService:
                 )
             elif action == "show_update_dialog":
                 return self._with_state(launcher.show_update_dialog())
+            elif action == "show_yatori_rollback_dialog":
+                return self._with_state(launcher.show_yatori_rollback_dialog())
+            elif action == "install_yatori_rollback":
+                if not launcher.install_yatori_rollback_async(script_type):
+                    return self._failure("无法启动版本回退，请重新打开回退窗口确认")
             elif action == "install_yatori_update":
                 if not launcher.install_yatori_update_async(script_type):
                     return self._failure(

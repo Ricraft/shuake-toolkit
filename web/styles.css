@@ -1835,6 +1835,9 @@ select.input-field option {
 
 .qb-input[readonly] { color: var(--text-secondary); }
 
+/* 网格把单元格拉到行高时，输入框不再用 flex:1 吃掉多出来的高度 */
+.qb-input-group > .qb-input { flex: 0 0 auto; }
+
 .qb-copy-btn {
     position: absolute;
     right: 0.5rem;
@@ -2071,13 +2074,64 @@ select.input-field option {
     margin-bottom: 1.125rem;
 }
 
+.qb-third-party-disclaimer {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+    padding: 0.625rem 0.875rem;
+    font-size: 0.8125rem;
+    line-height: 1.55;
+    color: var(--text-secondary);
+    background: var(--warning-soft);
+    border: 1px solid rgba(245, 184, 76, 0.28);
+    border-radius: var(--radius-sm);
+}
+
+.qb-third-party-disclaimer > i {
+    flex: 0 0 auto;
+    margin-top: 0.15rem;
+    color: var(--warning);
+}
+
 .qb-ai-grid {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
     gap: 1rem 1.125rem;
+    align-items: start;
 }
 
 .qb-input-full { grid-column: 1 / -1; }
+
+/* 第三方题库：设置区默认随总开关显隐，两列按行配对后行高只由内容决定 */
+.qb-tp-settings[hidden] { display: none; }
+.qb-tp-toggle { user-select: none; }
+.qb-tp-note { align-self: stretch; justify-content: flex-end; }
+
+.qb-import-box {
+    padding: 0.75rem 1rem;
+    border: 1px solid var(--border-medium);
+    border-radius: var(--radius-sm);
+}
+
+.qb-import-box summary { cursor: pointer; }
+.qb-import-box[open] summary { margin-bottom: 0.75rem; }
+.qb-import-box textarea {
+    display: block;
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 8rem;
+    margin-top: 0.375rem;
+    resize: vertical;
+}
+
+.qb-import-actions {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
+    margin: 0.5rem 0;
+}
 
 .qb-select-wrap { position: relative; }
 
@@ -2163,6 +2217,8 @@ select.qb-input option {
     padding: 0.75rem 1rem;
     border-radius: var(--radius-sm);
     font-size: 0.8125rem;
+    min-height: 2.5rem;
+    box-sizing: border-box;
     display: flex;
     align-items: center;
     gap: 0.625rem;

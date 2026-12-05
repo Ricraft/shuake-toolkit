@@ -1096,11 +1096,16 @@ class InfrastructureTests(unittest.TestCase):
 
     def test_yatori_install_stages_nested_release_and_preserves_live_config(self):
         with tempfile.TemporaryDirectory() as temp_dir:
-            manager = CoreManager(temp_dir)
+            checkout = Path(temp_dir, "checkout")
+            external = Path(temp_dir, "programs", "Yatori")
+            external.mkdir(parents=True)
+            with patch("src.core_runtime_locator.external_yatori_path", return_value=str(external)):
+                manager = CoreManager(str(checkout))
             yatori = Path(manager.yatori_path)
+            self.assertEqual(yatori, external)
             (yatori / "config.yaml").write_text("account: current\n", encoding="utf-8")
             (yatori / "old-core.txt").write_text("old", encoding="utf-8")
-            Path(temp_dir, "config.yaml.bak").write_text(
+            (checkout / "config.yaml.bak").write_text(
                 "account: stale\n",
                 encoding="utf-8",
             )
@@ -1121,6 +1126,7 @@ class InfrastructureTests(unittest.TestCase):
             }
 
             def fake_download(_url, target_path, _progress=None, **_kwargs):
+                self.assertEqual(Path(target_path).parent.parent, external.parent)
                 Path(target_path).write_bytes(payload)
                 return True
 
@@ -1139,7 +1145,7 @@ class InfrastructureTests(unittest.TestCase):
             self.assertFalse((yatori / "old-core.txt").exists())
             self.assertEqual(manager.local_versions["yatori"], "v2.6.2-beta.11")
             self.assertEqual(
-                list(Path(temp_dir).glob(".yatori-update-*")),
+                list(external.parent.glob(".yatori-update-*")),
                 [],
             )
 

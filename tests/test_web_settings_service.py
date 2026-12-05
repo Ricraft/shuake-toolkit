@@ -2,8 +2,29 @@ import threading
 from copy import deepcopy
 from types import SimpleNamespace
 
+import pytest
+
 from src.config_service import ConfigService
-from src.web_settings_service import WebSettingsService
+from src.web_settings_service import SettingsValidationError, WebSettingsService
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"yanxi_url": "file:///query"},
+        {"yanxi_info_url": "https://bad host/info"},
+        {"zerror_official_url": "https:///api/query"},
+        {"third_party_timeout": 61},
+        {"third_party_timeout": "8"},
+        {"third_party_order": ["unknown"]},
+        {"third_party_order": "yanxi"},
+        {"zerror_official_token": "secret\nvalue"},
+        {"yanxi_token": "x" * 257},
+    ],
+)
+def test_malformed_third_party_settings_are_rejected(fields):
+    with pytest.raises(SettingsValidationError):
+        WebSettingsService._validate_question_bank_payload({"port": 8083, **fields})
 
 
 def make_launcher(tmp_path):
@@ -115,6 +136,17 @@ def valid_payload():
         },
         "questionbank": {"port": 8084},
     }
+
+
+def test_onboarding_partial_account_save_leaves_other_groups_untouched(tmp_path):
+    launcher = make_launcher(tmp_path)
+    launcher._load_autovisor_config_data = lambda: {"accounts": ["invalid-existing-account"]}
+    result = WebSettingsService(launcher).save({"yatori": {"users": [{"account": "new"}]}})
+    assert result["ok"] is True
+    assert launcher.calls == [("yatori",)]
+    assert [path.read_text(encoding="utf-8") for path in launcher.paths] == [
+        "new-yatori", "old-autovisor", "old-qb",
+    ]
 
 
 def test_malformed_autovisor_account_is_rejected_before_any_write(tmp_path):

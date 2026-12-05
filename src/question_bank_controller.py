@@ -15,18 +15,31 @@ import sqlite3
 import time
 import traceback
 import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 from threading import RLock
 
 from src.atomic_io import atomic_dump_json, capture_file_state, restore_file_state
+from src.question_bank_providers import (
+    PROVIDERS,
+    PROVIDER_NAMES,
+    TOKEN_KEYS,
+    clean_token,
+    load_provider_settings,
+    mask_provider_settings,
+    parse_provider_config_text,
+    test_provider_connection,
+    validate_provider_settings,
+)
 
 try:
     from src.题库服务器 import (
         QuestionBankServer,
         configure_ai_models,
         configure_auto_save,
+        configure_third_party,
     )
 
     QUESTION_BANK_AVAILABLE = True
@@ -34,6 +47,7 @@ except ImportError:  # pragma: no cover - packaging/runtime dependency failure
     QuestionBankServer = None
     configure_ai_models = lambda **_kwargs: None
     configure_auto_save = lambda **_kwargs: None
+    configure_third_party = lambda _config: None
     QUESTION_BANK_AVAILABLE = False
 
 
@@ -50,6 +64,7 @@ class QuestionBankController:
         server_factory=None,
         configure_models: Callable[..., None] = configure_ai_models,
         configure_auto_save_setting: Callable[..., None] = configure_auto_save,
+        configure_providers: Callable[[dict], None] = configure_third_party,
         prepare_environment: Callable[[], None] | None = None,
         get_external_db_info: Callable[[], str] | None = None,
         on_status_change: Callable[[], None] | None = None,
@@ -63,6 +78,7 @@ class QuestionBankController:
         self.server_factory = server_factory if server_factory is not None else QuestionBankServer
         self.configure_models = configure_models
         self.configure_auto_save_setting = configure_auto_save_setting
+        self.configure_providers = configure_providers
         self.on_status_change = on_status_change or (lambda: None)
         self.sync_external_url = sync_external_url or (lambda: None)
         self.port_checker = port_checker or self._is_port_listening
@@ -83,6 +99,7 @@ class QuestionBankController:
         self.ai_type = "OPENAI"
         self.ai_concurrent = True
         self.auto_save = True
+        self._provider_settings = load_provider_settings({})
         self._zerror_db_logged = False
         self.prepare_environment = (
             prepare_environment or self.configure_zerror_environment
@@ -135,11 +152,14 @@ class QuestionBankController:
         """Load persisted settings without overwriting a damaged file."""
         try:
             if not self.config_path.exists():
+                self._apply_third_party_config()
                 return
             saved = json.loads(self.config_path.read_text(encoding="utf-8"))
             if not isinstance(saved, dict):
                 return
 
+            self._provider_settings = load_provider_settings(saved)
+            self._apply_third_party_config()
             self.auto_start = bool(saved.get("auto_start", True))
             self.ai_enabled = bool(saved.get("ai_enabled", True))
             self.ai_type = str(saved.get("ai_type", "OPENAI"))
@@ -194,6 +214,16 @@ class QuestionBankController:
             if strict:
                 raise
 
+    def _apply_third_party_config(self, *, strict: bool = False) -> None:
+        if not self.available:
+            return
+        try:
+            self.configure_providers(load_provider_settings(self._provider_settings))
+        except Exception as exc:
+            self.log(f"[QB] 第三方题库配置应用失败（{type(exc).__name__}）")
+            if strict:
+                raise RuntimeError("第三方题库运行配置应用失败") from None
+
     def save_settings(self) -> bool:
         with self._lock:
             return self._save_settings()
@@ -211,12 +241,13 @@ class QuestionBankController:
                     "ai_api_key": self.ai_api_key,
                     "auto_save": self.auto_save,
                     "port": self.port,
+                    **self._provider_settings,
                 },
             )
             self.log("[QB] 题库设置已保存到本地")
             return True
         except Exception as exc:
-            self.log(f"[QB] 保存题库设置失败: {exc}")
+            self.log(f"[QB] 保存题库设置失败（{type(exc).__name__}）")
             return False
 
     def get_settings(self) -> dict:
@@ -230,7 +261,22 @@ class QuestionBankController:
                 "ai_api_key": self.ai_api_key,
                 "auto_save": self.auto_save,
                 "port": self.port,
+                **mask_provider_settings(self._provider_settings),
             }
+
+    def get_provider_runtime_config(self) -> dict:
+        with self._lock:
+            return load_provider_settings(self._provider_settings)
+
+    def get_ai_runtime_config(self) -> dict | None:
+        with self._lock:
+            fields = {
+                "type": self.ai_type.strip(), "url": self.ai_url.strip(),
+                "model": self.ai_model.strip(), "api_key": self.ai_api_key.strip(),
+            }
+            if self.ai_enabled and all(fields[key] for key in ("url", "model", "api_key")):
+                return fields
+            return None
 
     def update_settings(self, payload) -> dict:
         with self._lock:
@@ -246,7 +292,22 @@ class QuestionBankController:
         if not 1024 <= port <= 65535:
             return {"ok": False, "message": "题库端口必须在 1024 到 65535 之间"}
 
-        previous = self.get_settings()
+        provider_updates = {
+            key: payload[key] for key in self._provider_settings if key in payload
+        }
+        try:
+            validate_provider_settings(provider_updates)
+            for key in TOKEN_KEYS:
+                if key in provider_updates and "*" in provider_updates[key]:
+                    del provider_updates[key]
+            provider_settings = load_provider_settings({**self._provider_settings, **provider_updates})
+            for provider in PROVIDERS:
+                if provider_settings[f"{provider}_enabled"] and not provider_settings[f"{provider}_token"]:
+                    raise ValueError(f"启用{PROVIDER_NAMES[provider]}前请填写 Token")
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
+
+        previous = {**self.get_settings(), **self._provider_settings}
         try:
             file_snapshot = capture_file_state([self.config_path])
         except OSError as exc:
@@ -260,6 +321,7 @@ class QuestionBankController:
         self.ai_api_key = str(payload.get("ai_api_key", ""))
         self.auto_save = bool(payload.get("auto_save", True))
         self.port = port
+        self._provider_settings = provider_settings
 
         if not self.save_settings():
             self._restore_settings(previous)
@@ -268,6 +330,7 @@ class QuestionBankController:
         restart_attempted = False
         try:
             self.apply_ai_config(strict=True)
+            self._apply_third_party_config(strict=True)
             if self.available:
                 self.configure_auto_save_setting(enabled=self.auto_save)
             if was_running and port != previous["port"]:
@@ -292,7 +355,124 @@ class QuestionBankController:
                 restart_server=restart_attempted,
                 failure_message=f"题库设置应用失败: {exc}",
             )
-        return {"ok": True, "message": "题库设置已保存"}
+        masked = mask_provider_settings(self._provider_settings)
+        return {
+            "ok": True,
+            "message": "题库设置已保存",
+            "provider_token_masks": {key: masked[key] for key in TOKEN_KEYS},
+        }
+
+    def test_provider(self, payload, *, zhs_bank=None) -> dict:
+        payload = payload if isinstance(payload, dict) else {}
+        provider = payload.get("provider")
+        if provider not in PROVIDERS:
+            return {"ok": False, "message": "未知的第三方题库"}
+        settings = self.get_provider_runtime_config()
+        if provider == "yanxi" and zhs_bank is not None:
+            settings["yanxi_token"] = clean_token(zhs_bank.get("token"))
+            settings["yanxi_url"] = zhs_bank.get("query_url") or settings["yanxi_url"]
+            settings["yanxi_info_url"] = zhs_bank.get("info_url") or settings["yanxi_info_url"]
+
+        token_key, query_key = f"{provider}_token", f"{provider}_url"
+        token = clean_token(payload.get("token"))
+        temporary_token = bool(token and "*" not in token)
+        overrides = {token_key: token} if temporary_token else {}
+        if payload.get("url"):
+            overrides[query_key] = payload["url"]
+        if provider == "yanxi" and payload.get("info_url"):
+            overrides["yanxi_info_url"] = payload["info_url"]
+        try:
+            validate_provider_settings(overrides)
+            if provider == "yanxi" and "yanxi_info_url" not in overrides and (
+                query_key in overrides and overrides[query_key] != settings[query_key]
+            ):
+                query = urlsplit(overrides[query_key])
+                path = query.path.rstrip("/")
+                if not path.endswith("/query"):
+                    raise ValueError("言希查询地址须以 /query 结尾，或填写额度查询地址")
+                overrides["yanxi_info_url"] = urlunsplit(
+                    query._replace(path=path.removesuffix("/query") + "/info", query="")
+                )
+            test_key = "yanxi_info_url" if provider == "yanxi" else query_key
+            validate_provider_settings({test_key: overrides.get(test_key, settings[test_key])})
+            if not temporary_token and test_key in overrides:
+                old, new = urlsplit(settings[test_key]), urlsplit(overrides[test_key])
+                if (old.scheme, old.netloc.lower()) != (new.scheme, new.netloc.lower()):
+                    raise ValueError("测试不同站点时，请输入完整 Token")
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
+        settings.update(overrides)
+        return test_provider_connection(provider, settings)
+
+    def import_provider_config(self, payload) -> dict:
+        text = payload.get("text") if isinstance(payload, dict) else None
+        try:
+            parsed = parse_provider_config_text(text)
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
+        providers = parsed["providers"]
+        warnings = parsed["warnings"]
+        if not providers:
+            message = "识别到了配置，但没有有效 Token" if warnings else (
+                "没有识别到言希或 Zerror 官方的配置，请确认复制的是完整 JSON"
+            )
+            return {"ok": False, "message": message, "warnings": warnings}
+
+        with self._lock:
+            previous = self._provider_settings
+            merged = {**previous, "third_party_enabled": True}
+            for provider, info in providers.items():
+                merged[f"{provider}_token"] = info["token"]
+                merged[f"{provider}_enabled"] = True
+                if info["url"]:
+                    merged[f"{provider}_url"] = info["url"]
+            try:
+                validate_provider_settings(merged)
+                file_snapshot = capture_file_state([self.config_path])
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc), "warnings": warnings}
+            except OSError as exc:
+                self.log(f"[QB] 导入前读取题库设置失败（{type(exc).__name__}）")
+                return {"ok": False, "message": "无法读取旧题库设置，请检查文件权限"}
+
+            self._provider_settings = merged
+            saved = False
+            try:
+                saved = self._save_settings()
+                if saved:
+                    self._apply_third_party_config(strict=True)
+            except Exception as exc:
+                self.log(f"[QB] 导入第三方题库设置失败（{type(exc).__name__}）")
+            else:
+                if saved:
+                    masked = mask_provider_settings(merged)
+                    return {
+                        "ok": True,
+                        "imported": {
+                            provider: {
+                                "token_mask": masked[f"{provider}_token"],
+                                "url": masked[f"{provider}_url"],
+                            }
+                            for provider in providers
+                        },
+                        "warnings": warnings,
+                        "message": "已导入 " + "、".join(PROVIDER_NAMES[p] for p in providers),
+                    }
+
+            self._provider_settings = previous
+            details = []
+            try:
+                restore_file_state(file_snapshot)
+            except OSError as exc:
+                self.log(f"[QB] 恢复题库设置文件失败（{type(exc).__name__}）")
+                details.append("旧设置文件恢复失败")
+            if saved:
+                try:
+                    self._apply_third_party_config(strict=True)
+                except RuntimeError:
+                    details.append("旧运行配置恢复失败")
+            message = "第三方题库设置应用失败" if saved else "第三方题库设置写入失败"
+            return {"ok": False, "message": "，".join([message, *details]), "warnings": warnings}
 
     def _restore_settings(self, settings: dict) -> None:
         self.auto_start = settings["auto_start"]
@@ -303,6 +483,7 @@ class QuestionBankController:
         self.ai_api_key = settings["ai_api_key"]
         self.auto_save = settings["auto_save"]
         self.port = settings["port"]
+        self._provider_settings = load_provider_settings(settings)
 
     def _rollback_settings_update(
         self,
@@ -324,6 +505,10 @@ class QuestionBankController:
             self.apply_ai_config(strict=True)
         except Exception as exc:
             details.append(f"旧运行配置恢复失败: {exc}")
+        try:
+            self._apply_third_party_config(strict=True)
+        except RuntimeError as exc:
+            details.append(f"第三方题库配置恢复失败: {exc}")
         if self.available:
             try:
                 self.configure_auto_save_setting(enabled=self.auto_save)
@@ -376,6 +561,7 @@ class QuestionBankController:
             self.prepare_environment()
             if self.server:
                 self.server.stop()
+            self._apply_third_party_config(strict=True)
             self.server = self.server_factory(port=self.port)
             self.log(f"[QB] 创建题库服务器实例，端口={self.port}")
             self.server.start()

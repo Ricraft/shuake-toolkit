@@ -5,9 +5,11 @@ from __future__ import annotations
 import locale
 import os
 import socket
+import threading
 import time
 
 from src.config_service import ConfigService
+from src.windows_integrity import yatori_integrity_error
 
 
 class CoreLaunchService:
@@ -41,9 +43,24 @@ class CoreLaunchService:
                 return "ZHS 尚未登录或登录已失效，请先扫码登录"
         return ""
 
+    def _sync_question_bank_settings(self, core):
+        launcher = self.launcher
+        label = "Yatori" if core == "yatori" else "ZHS"
+        try:
+            with launcher.__dict__.setdefault("_web_settings_transaction_lock", threading.RLock()):
+                if core == "yatori":
+                    launcher._sync_yatori_ai_settings()
+                else:
+                    launcher._sync_zhs_runtime_settings()
+        except Exception as exc:
+            launcher.log_system(f"同步 {label} 题库设置失败（{type(exc).__name__}）")
+            return f"无法写入 {label} 题库设置"
+        return None
+
     def start_yatori(self) -> bool:
         launcher = self.launcher
         if launcher.running.get("yatori") or launcher.starting.get("yatori"):
+            self._sync_question_bank_settings("yatori")
             launcher.log_system("Yatori 已经在运行或启动中")
             return True
         if not launcher._get_runtime_coordinator().prepare_start("yatori"):
@@ -86,7 +103,15 @@ class CoreLaunchService:
                 "未找到 Yatori 可执行文件，请检查核心是否安装完整",
             )
 
+        integrity_error = yatori_integrity_error(entry_path)
+        if integrity_error:
+            launcher.log_system(integrity_error)
+            return launcher._reject_runtime_start("yatori", integrity_error, failure_kind="configuration")
+
         launcher._sync_yatori_question_bank_url()
+        sync_error = self._sync_question_bank_settings("yatori")
+        if sync_error:
+            return launcher._reject_runtime_start("yatori", sync_error, failure_kind="configuration")
         if not launcher._claim_runtime_start("yatori"):
             if launcher._last_start_failure_kind.get("yatori") == "system":
                 return False
@@ -516,6 +541,7 @@ class CoreLaunchService:
         """
         launcher = self.launcher
         if launcher.running.get("zhs") or launcher.starting.get("zhs"):
+            self._sync_question_bank_settings("zhs")
             launcher.log_system("ZHS 已经在运行或启动中")
             return True
 
@@ -551,6 +577,9 @@ class CoreLaunchService:
                 "zhs", message, failure_kind="configuration",
             )
 
+        sync_error = self._sync_question_bank_settings("zhs")
+        if sync_error:
+            return launcher._reject_runtime_start("zhs", sync_error, failure_kind="configuration")
         try:
             args = service.build_command(
                 action, courses, submit_exam=submit_exam, url=url,

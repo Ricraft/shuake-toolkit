@@ -1,6 +1,6 @@
 """题库 models：查询结果、信息、题型映射"""
 
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, Field
 
 # 题库题型 ID → enncy type 字符串映射
 # 与项目内 QuestionType (SINGLE=1, MULTI=2, FILL=3, JUDGE=14) 对应
@@ -64,5 +64,5 @@ class QuestionBankInfo(BaseModel):
     """题库信息接口（/info）返回数据"""
 
     times: int = 0
-    user_times: int = 0
+    user_times: int = Field(default=0, validation_alias=AliasChoices("use_times", "user_times"))
     success_times: int = 0

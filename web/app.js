@@ -28,6 +28,7 @@
         let settingsSaveRequestSequence = 0;
         let latestSettingsSaveSequence = 0;
         let qbSettingsSaveTail = Promise.resolve();
+        let qbProviderImport = null;
         const qbSettingsSaveInFlight = new Map();
         let qbSettingsSavePendingCount = 0;
         let qbSettingsSaveRequestSequence = 0;
@@ -132,7 +133,7 @@
             WELEARN:{videoModes:['0','1','2'],examModes:['0','1','2'],requireUrl:false,urlHint:'按平台默认入口可留空'},
             HQKJ:{videoModes:['0','1','2'],examModes:['0'],requireUrl:true,urlHint:'建议填写登录后对应的海旗分站地址'}
         };
-        const YATORI_EXAM_HINT = '模式1使用 Yatori 自身 AI 模型；模式2使用外置题库 API（题库服务可配置 AI 兜底，未启动时仍可配置）；模式3仅学习通内置 AI。';
+        const YATORI_EXAM_HINT = 'AI 大模型自动答题使用题库配置的 AI 模型；外置题库答题优先使用题库配置；内置 AI 答题使用学习通 AI，无 Token 消耗。';
 
         function getYatoriPlatformLabel(pc) { const m = YATORI_PLATFORM_OPTIONS.find(i => i.value === pc); return m ? m.label : (pc || '学习通'); }
         function getYatoriPlatformModeRule(pc) { return YATORI_PLATFORM_MODE_RULES[pc] || YATORI_PLATFORM_MODE_RULES.XUEXITONG; }
@@ -220,6 +221,7 @@
                 yatori_version: runtime.yatori_version||runtime.versions?.yatori||'Yatori Core',
                 autovisor_version: runtime.autovisor_version||runtime.versions?.autovisor||'Autovisor Core',
                 about_version: runtime.about_version||'',
+                launcher_version: runtime.launcher_version || /统一启动器\s*([^ |]+)/.exec(runtime.about_version || '')?.[1] || '',
                 core_paths: runtime.core_paths||(runtime.paths?`Yatori: ${runtime.paths.yatori||''}\nAutovisor: ${runtime.paths.autovisor||''}`:''),
                 starting: { ...(runtime.starting||{}) },
                 dependency_installing: { ...(runtime.dependency_installing||{}) },
@@ -938,6 +940,7 @@
         }
 
         async function saveSettings(showSuccess = true) {
+            if (qbProviderImport) await qbProviderImport;
             captureCurrentConfigTab();
             const msg = validateWebSettingsBeforeSave();
             if (msg) { showToast(msg, 'error'); return { ok: false, message: msg }; }
@@ -1142,6 +1145,9 @@
 
         let yatoriUpdateConfirming = false;
         let yatoriUpdateInstalling = false;
+        let pendingYatoriRollback = null;
+        let yatoriRollbackBusy = false;
+        let yatoriRollbackInstalling = false;
         let yatoriUpdateLastPhase = 'idle';
 
         function formatUpdateBytes(value) {
@@ -1182,8 +1188,10 @@
             if (box) box.hidden = !busy;
         }
 
-        function updateYatoriProgressView(info) {
-            const box = document.getElementById('yatori-update-progress');
+        function updateYatoriProgressView(info, rollback = false) {
+            const prefix = rollback ? 'yatori-rollback-progress' : 'yatori-update-progress';
+            const operation = rollback ? '回退' : '更新';
+            const box = document.getElementById(prefix);
             if (!box) return;
             box.hidden = false;
             const phase = ['downloading', 'installing', 'completed', 'failed'].includes(info?.phase)
@@ -1195,14 +1203,14 @@
                 : Math.max(0, Math.min(100, Number.isFinite(rawPercent) ? rawPercent : 0));
             box.dataset.phase = phase;
             setText(
-                'yatori-update-progress-label',
-                phase === 'completed' ? '更新完成'
-                    : phase === 'failed' ? '更新失败'
+                `${prefix}-label`,
+                phase === 'completed' ? `${operation}完成`
+                    : phase === 'failed' ? `${operation}失败`
                     : phase === 'installing' ? '正在安装'
                     : '正在下载'
             );
-            setText('yatori-update-progress-percent', `${percent.toFixed(percent >= 100 ? 0 : 1)}%`);
-            const bar = document.getElementById('yatori-update-progress-bar');
+            setText(`${prefix}-percent`, `${percent.toFixed(percent >= 100 ? 0 : 1)}%`);
+            const bar = document.getElementById(`${prefix}-bar`);
             if (bar) bar.style.width = `${percent}%`;
             const parts = [];
             const source = String(info?.mode || '').trim();
@@ -1217,7 +1225,7 @@
             if (speed) parts.push(`剩余 ${speed}`);
             const message = String(info?.message || '').trim();
             if (message) parts.push(message);
-            setText('yatori-update-progress-detail', parts.filter(Boolean).join(' · ') || (
+            setText(`${prefix}-detail`, parts.filter(Boolean).join(' · ') || (
                 phase === 'completed' ? '核心文件已替换完成'
                     : phase === 'failed' ? '请稍后重试'
                     : '正在准备下载...'
@@ -1272,6 +1280,18 @@
                 return;
             }
             if (core !== 'yatori') return;
+            if (info.operation === 'rollback') {
+                if (yatoriRollbackInstalling) {
+                    updateYatoriProgressView(info, true);
+                    if (phase === 'completed' || phase === 'failed') {
+                        yatoriRollbackInstalling = false;
+                        setYatoriRollbackBusy(false);
+                        showToast(phase === 'completed' ? 'Yatori 回退完成' : 'Yatori 回退失败，请查看进度详情',
+                            phase === 'completed' ? 'success' : 'error');
+                    }
+                }
+                return;
+            }
             const wasActive = yatoriUpdateLastPhase === 'downloading' || yatoriUpdateLastPhase === 'installing';
             if (phase === 'downloading' || phase === 'installing') {
                 yatoriUpdateLastPhase = phase;
@@ -1416,6 +1436,62 @@
             } finally {
                 yatoriUpdateConfirming = false;
             }
+        }
+
+        async function openYatoriRollbackDialog() {
+            if (yatoriRollbackBusy) return;
+            return runWebActionLocked('show_yatori_rollback_dialog', [], async () => {
+                try {
+                    const result = await apiCall('perform_action', 'show_yatori_rollback_dialog');
+                    if (!handleWebActionResult(result, '无法获取 Yatori 回退版本')) return;
+                    const info = result.rollbackDialog;
+                    if (!info) return;
+                    pendingYatoriRollback = info;
+                    setText('yatori-rollback-current', info.currentVersion || '未知');
+                    setText('yatori-rollback-target', info.targetVersion || '未知');
+                    setText('yatori-rollback-asset', info.assetName || '未知');
+                    setText('yatori-rollback-published', info.publishedAt || '未提供');
+                    setText('yatori-rollback-notes', info.releaseNotes);
+                    document.getElementById('yatori-rollback-progress').hidden = true;
+                    setYatoriRollbackBusy(false);
+                    document.getElementById('yatori-rollback-modal').classList.add('active');
+                } catch (error) {
+                    if (!error?.silent) showToast('无法获取 Yatori 回退版本', 'error');
+                }
+            });
+        }
+
+        function setYatoriRollbackBusy(busy) {
+            yatoriRollbackBusy = busy;
+            const button = document.getElementById('yatori-rollback-confirm-btn');
+            button.disabled = busy || !pendingYatoriRollback;
+            button.textContent = busy ? '正在回退…' : '确认回退';
+            document.getElementById('yatori-rollback-cancel-btn').disabled = busy;
+        }
+
+        function closeYatoriRollbackModal() {
+            if (yatoriRollbackBusy) return;
+            pendingYatoriRollback = null;
+            document.getElementById('yatori-rollback-modal').classList.remove('active');
+        }
+
+        async function confirmYatoriRollback() {
+            const token = pendingYatoriRollback?.confirmationToken;
+            if (yatoriRollbackBusy || !token) return;
+            pendingYatoriRollback = null;
+            setYatoriRollbackBusy(true);
+            updateYatoriProgressView({ phase: 'downloading' }, true);
+            try {
+                const result = await apiCall('perform_action', 'install_yatori_rollback', token);
+                yatoriRollbackInstalling = !!result?.ok;
+                if (handleWebActionResult(result, 'Yatori 回退启动失败')) return;
+                updateYatoriProgressView({ phase: 'failed', message: result?.message }, true);
+            } catch (error) {
+                updateYatoriProgressView({ phase: 'failed', message: 'Yatori 回退启动失败' }, true);
+                if (!error?.silent) showToast('Yatori 回退启动失败', 'error');
+            }
+            yatoriRollbackInstalling = false;
+            setYatoriRollbackBusy(false);
         }
 
         async function confirmAndPerform(action, message) {
@@ -1815,6 +1891,7 @@
 
          // ===== 题库设置本地保存 =====
          function gatherQbSettings() {
+             const zerrorFirst = document.getElementById('qb-tp-order')?.value === 'zerror_official';
              return {
                  auto_start: document.getElementById('qb-auto-start')?.checked ?? true,
                  ai_enabled: document.getElementById('qb-ai-enabled')?.checked ?? false,
@@ -1824,10 +1901,27 @@
                  ai_api_key: document.getElementById('qb-ai-api-key')?.value || '',
                  auto_save: document.getElementById('qb-auto-save')?.checked ?? true,
                  port: parseInt(document.getElementById('y-qb-port')?.value || '8083'),
+                 third_party_enabled: !!document.getElementById('qb-tp-enabled')?.checked,
+                 third_party_order: zerrorFirst ? ['zerror_official', 'yanxi'] : ['yanxi', 'zerror_official'],
+                 third_party_timeout: Number(document.getElementById('qb-tp-timeout')?.value ?? 8),
+                 yanxi_enabled: !!document.getElementById('qb-yanxi-enabled')?.checked,
+                 yanxi_token: document.getElementById('qb-yanxi-token')?.value || '',
+                 yanxi_url: document.getElementById('qb-yanxi-url')?.value ?? 'https://tk.enncy.cn/query',
+                 yanxi_info_url: document.getElementById('qb-yanxi-info-url')?.value ?? 'https://tk.enncy.cn/info',
+                 zerror_official_enabled: !!document.getElementById('qb-zerror-enabled')?.checked,
+                 zerror_official_token: document.getElementById('qb-zerror-token')?.value || '',
+                 zerror_official_url: document.getElementById('qb-zerror-url')?.value ?? 'https://api.zaizhexue.top/api/query',
              };
          }
 
-         function loadQbSettings(settings) {
+         function syncThirdPartyUi() {
+            const master = document.getElementById('qb-tp-enabled');
+            const panel = document.getElementById('qb-tp-settings');
+            if (!master || !panel) return;
+            panel.hidden = !master.checked;
+        }
+
+        function loadQbSettings(settings) {
              if (!settings || typeof settings !== 'object') return;
              const setCheck = (id, val) => { const el = document.getElementById(id); if (el) el.checked = !!val; };
              const setValue = (id, val) => { const el = document.getElementById(id); if (el && val != null) el.value = val; };
@@ -1839,8 +1933,19 @@
              setValue('qb-ai-api-key', settings.ai_api_key || '');
              setCheck('qb-auto-save', settings.auto_save !== false);
              setValue('y-qb-port', settings.port || 8083);
+             setCheck('qb-tp-enabled', settings.third_party_enabled);
+             setValue('qb-tp-order', settings.third_party_order?.[0] || 'yanxi');
+             setValue('qb-tp-timeout', settings.third_party_timeout ?? 8);
+             setCheck('qb-yanxi-enabled', settings.yanxi_enabled);
+             setValue('qb-yanxi-token', settings.yanxi_token ?? '');
+             setValue('qb-yanxi-url', settings.yanxi_url ?? 'https://tk.enncy.cn/query');
+             setValue('qb-yanxi-info-url', settings.yanxi_info_url ?? 'https://tk.enncy.cn/info');
+             setCheck('qb-zerror-enabled', settings.zerror_official_enabled);
+             setValue('qb-zerror-token', settings.zerror_official_token ?? '');
+             setValue('qb-zerror-url', settings.zerror_official_url ?? 'https://api.zaizhexue.top/api/query');
              // 触发URL预览更新
              syncQbAiField();
+             syncThirdPartyUi();
          }
 
          function cancelPendingQbAutoSave() {
@@ -1866,13 +1971,14 @@
              if (!reset) return;
              qbSettingsStatusResetTimer = setTimeout(() => {
                  if (sequence === latestQbSettingsSaveSequence && statusEl.textContent === message) {
-                     statusEl.textContent = 'AI配置将自动保存';
+                     statusEl.textContent = '题库配置将自动保存';
                  }
                  qbSettingsStatusResetTimer = null;
              }, 3000);
          }
 
          async function saveQbSettings(options = {}) {
+             if (qbProviderImport) await qbProviderImport;
              const source = options.source || 'manual';
              const sequence = Number.isInteger(options.requestSequence)
                  ? options.requestSequence
@@ -1907,14 +2013,43 @@
 
              const result = await record.promise;
              if (sequence === latestQbSettingsSaveSequence) {
+                 if (result?.ok && result.provider_token_masks) {
+                     const tokenFields = {yanxi_token: 'qb-yanxi-token', zerror_official_token: 'qb-zerror-token'};
+                     for (const [key, id] of Object.entries(tokenFields)) {
+                         const field = document.getElementById(id);
+                         if (field && field.value === settings[key]) {
+                             field.value = result.provider_token_masks[key];
+                         }
+                     }
+                 }
                  const successText = source === 'auto' ? '已自动保存' : '配置已保存';
                  setQbSettingsSaveStatus(
-                     result?.ok ? successText : '保存失败',
+                     result?.ok ? successText : (result?.message || '保存失败'),
                      sequence,
                      !!result?.ok,
                  );
+                 if (result?.yatori_ai_synced) void refreshSyncedYatoriAi(sequence);
              }
              return result;
+         }
+
+         async function refreshSyncedYatoriAi(sequence) {
+             const fields = {aiType: 'y-ai-type', aiUrl: 'y-ai-url', model: 'y-ai-model', API_KEY: 'y-ai-api-key'};
+             const inputs = Object.entries(fields).map(([key, id]) => [key, document.getElementById(id)]);
+             const before = inputs.map(([, input]) => input?.value);
+             try {
+                 const stateResponse = await apiCall('get_initial_state');
+                 const ai = stateResponse?.settings?.yatori?.setting?.aiSetting;
+                 if (!ai || sequence !== latestQbSettingsSaveSequence ||
+                     inputs.some(([, input], i) => input?.value !== before[i])) return;
+                 if (state.settings?.yatori?.setting) state.settings.yatori.setting.aiSetting = ai;
+                 for (const [key, input] of inputs) {
+                     if (input) input.value = ai[key] ?? '';
+                 }
+                 setText('y-ai-url-preview', `预览: ${ai.aiUrl || '未设置'}`);
+             } catch {
+                 // The saved configuration is still applied on the next core launch.
+             }
          }
 
          async function manualSaveQbSettings() {
@@ -1935,6 +2070,86 @@
                  void saveQbSettings({ source: 'auto', requestSequence: sequence });
              }, 800);
          }
+
+        async function importQbProviderConfig() {
+            if (qbProviderImport) return;
+            const input = document.getElementById('qb-import-text');
+            const button = document.getElementById('qb-import-btn');
+            const status = document.getElementById('qb-import-result');
+            const text = input.value;
+            if (!text.trim()) {
+                status.textContent = '请先粘贴配置文本';
+                return;
+            }
+            const maxBytes = 256 * 1024;
+            if (text.length > maxBytes || new TextEncoder().encode(text).length > maxBytes) {
+                status.textContent = '配置文本不能超过 256 KB';
+                return;
+            }
+
+            if (window._qbSaveTimer) void saveQbSettings({source: 'manual'});
+            button.disabled = true;
+            input.readOnly = true;
+            status.textContent = '正在识别并保存…';
+            qbProviderImport = Promise.all([qbSettingsSaveTail, settingsSaveTail])
+                .then(() => apiCall('import_qb_provider_config', {text}))
+                .then(result => {
+                    const message = [result?.message || '导入失败', ...(result?.warnings || [])].join('；');
+                    status.textContent = message;
+                    if (!result?.ok) {
+                        showToast(result?.message || '导入失败', 'error');
+                        return;
+                    }
+
+                    const fields = {yanxi: 'qb-yanxi', zerror_official: 'qb-zerror'};
+                    for (const [provider, info] of Object.entries(result.imported)) {
+                        const prefix = fields[provider];
+                        if (!prefix) continue;
+                        document.getElementById(`${prefix}-enabled`).checked = true;
+                        document.getElementById(`${prefix}-token`).value = info.token_mask;
+                        document.getElementById(`${prefix}-url`).value = info.url;
+                    }
+                    document.getElementById('qb-tp-enabled').checked = true;
+                    syncThirdPartyUi();
+                    input.value = '';
+                    showToast(result.message, 'success');
+                })
+                .catch(() => {
+                    status.textContent = '导入失败，请重试';
+                    showToast(status.textContent, 'error');
+                })
+                .finally(() => {
+                    qbProviderImport = null;
+                    input.readOnly = false;
+                    button.disabled = false;
+                });
+            await qbProviderImport;
+        }
+
+        async function testQuestionBankProvider(provider, fieldPrefix) {
+            const button = document.getElementById(`qb-${fieldPrefix}-test-btn`);
+            const status = document.getElementById(`qb-${fieldPrefix}-test-result`);
+            if (button.disabled) return;
+            button.disabled = true;
+            status.className = 'qb-test-result';
+            status.style.display = 'flex';
+            status.textContent = '正在测试…';
+            try {
+                const saved = await saveQbSettings();
+                const result = saved?.ok
+                    ? await apiCall('test_question_bank_provider', {provider})
+                    : saved;
+                status.classList.add(result?.ok ? 'success' : 'error');
+                status.textContent = Number.isInteger(result?.times)
+                    ? `${result.message}，剩余 ${result.times} 次`
+                    : (result?.message || '测试失败');
+            } catch {
+                status.classList.add('error');
+                status.textContent = '测试失败';
+            } finally {
+                button.disabled = false;
+            }
+        }
 
         function syncAutovisorMulti(checked) {
             const toggle = document.getElementById('dashboard-autovisor-multi');
@@ -2041,6 +2256,8 @@
             const fetchRemote = !initialPreferenceLoadPending;
             initialPreferenceLoadPending = false;
             state.preferences = { autoStart: false, autoShutdown: false, yatoriMaxRuntimeMinutes: 0, closeLauncherOnComplete: false, autoRun: false, minimizeToTray: false, startMinimized: false, alwaysOnTop: false, notifyOnComplete: true, notifyOnError: true, soundEnabled: true, rememberGeometry: false, autoCleanLogs: false, theme: 'dark', bgType: 'none', bgUrl: '', tianyiThemeUnlocked: false, tianyiAchievementShown: false, tianyiChatHistory: [], tianyiPersona: '', achievements: {}, achievementResetToken: 0, ...loadStoredPreferences() };
+            state.preferences.onboardingState ??= {completedVersion: '', dismissedVersion: '', skippedSteps: [], step: 0};
+            state.preferences.zhsSelectedCourses ??= null;
             normalizeAchievementStore();
             syncPreferenceControls();
             syncTianyiThemeUnlockUI();
@@ -2877,6 +3094,7 @@
                 backendInitErrorShown = false;
                 showToast('HTML UI 已连接 Python 后端', 'success');
                 startRuntimePolling();
+                window.maybeShowOnboarding?.();
             } catch (error) {
                 initialized = false;
                 setBackendStatus('后端初始化失败，正在重试...');
@@ -5030,6 +5248,7 @@
             if (checked) zhsCourseKeys(zhsCourses).forEach((key) => zhsSelectedKeys.add(key));
             else zhsSelectedKeys.clear();
             document.querySelectorAll('.zhs-course-check').forEach((el) => { el.checked = !!checked; });
+            void savePreferenceSilent('zhsSelectedCourses', [...zhsSelectedKeys]);
             updateZhsCoursesMsg();
         }
 
@@ -5038,6 +5257,7 @@
             if (!key) return;
             zhsSelectionTouched = true;
             if (el.checked) zhsSelectedKeys.add(key); else zhsSelectedKeys.delete(key);
+            void savePreferenceSilent('zhsSelectedCourses', [...zhsSelectedKeys]);
             updateZhsCoursesMsg();
         }
 
@@ -5045,6 +5265,10 @@
             const box = zhsEl('zhs-course-list');
             if (!box) return;
             if (!courses || !courses.length) { zhsSelectedKeys.clear(); box.innerHTML = '<div class="empty-tip">还没有课程，请先点击「拉取课程」。</div>'; return; }
+            if (Array.isArray(state.preferences.zhsSelectedCourses)) {
+                zhsSelectedKeys = new Set(state.preferences.zhsSelectedCourses);
+                zhsSelectionTouched = true;
+            }
             pruneZhsSelection(courses);
             // 还没被用户手动改过时，默认勾选第一门；用户改过就完全按集合来（包括全部取消）。
             if (!zhsSelectionTouched && !zhsSelectedKeys.size) {
@@ -5062,6 +5286,9 @@
         function selectedZhsCourses() {
             // 勾选框只带 key，这里换回完整课程对象，后端才能拼出精确的 -c 参数；
             // 找不到时退回 key 字符串，后端仍能解析 "type:courseId:classId"。
+            if (!document.querySelector('.zhs-course-check') && Array.isArray(state.preferences.zhsSelectedCourses)) {
+                return state.preferences.zhsSelectedCourses.slice();
+            }
             return Array.from(document.querySelectorAll('.zhs-course-check:checked'))
                 .map(el => el.dataset.key)
                 .filter(Boolean)
@@ -5155,6 +5382,38 @@
             } finally {
                 if (btn) btn.disabled = false;
                 if (loading) loading.style.display = 'none';
+            }
+        }
+
+        async function testZhsQuestionBank() {
+            const button = zhsEl('z-qb-test-btn');
+            const status = zhsEl('z-qb-test-result');
+            const token = zhsEl('z-qb-token').value.trim();
+            if (!token) {
+                showToast('请先填写题库 Token', 'error');
+                return;
+            }
+            button.disabled = true;
+            status.hidden = false;
+            status.className = 'qb-test-result';
+            status.textContent = '正在查询额度…';
+            try {
+                const result = await apiCall('test_question_bank_provider', {
+                    provider: 'yanxi',
+                    source: 'zhs',
+                    accountIndex: zhsPanelState?.accountIndex ?? 0,
+                    token,
+                    url: zhsEl('z-qb-url').value.trim(),
+                });
+                status.classList.add(result?.ok ? 'success' : 'error');
+                status.textContent = result?.ok && Number.isInteger(result.times)
+                    ? `${result.message}，剩余 ${result.times} 次`
+                    : (result?.message || '题库额度查询失败');
+            } catch (error) {
+                status.classList.add('error');
+                status.textContent = error?.message || '题库额度查询失败';
+            } finally {
+                button.disabled = false;
             }
         }
 

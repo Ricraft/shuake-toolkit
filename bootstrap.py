@@ -62,7 +62,6 @@ FULL_MANIFEST_NAME = "full-manifest.json"
 REQUIREMENTS_NAME = "requirements.txt"
 LAUNCHER_NAME = "统一启动器.py"
 
-YATORI_DIR_NAME = "Yatori"
 YATORI_CORE_NAME = "yatori-go-console.exe"
 AUTOVISOR_DIR_NAME = "Autovisor"
 AUTOVISOR_RUNTIME_SCRIPT = "download_runtime_deps.py"
@@ -832,7 +831,9 @@ def read_full_manifest(root: str | os.PathLike[str] | None = None) -> dict[str, 
 
 
 def yatori_core_installed(root: str | os.PathLike[str] | None = None) -> bool:
-    return (Path(root or PROJECT_ROOT) / YATORI_DIR_NAME / YATORI_CORE_NAME).is_file()
+    from src.core_runtime_locator import managed_yatori_path
+
+    return (Path(managed_yatori_path(root or PROJECT_ROOT)) / YATORI_CORE_NAME).is_file()
 
 
 def _build_yatori_release_info(

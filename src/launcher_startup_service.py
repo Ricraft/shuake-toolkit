@@ -109,6 +109,7 @@ class LauncherStartupService:
                 ))
             ),
             on_installed=launcher._handle_core_installed,
+            stop_core=lambda core: launcher._stop_core_for_rollback(core),
             get_autovisor_version=launcher._get_autovisor_display_version,
             schedule=launcher._after,
         )

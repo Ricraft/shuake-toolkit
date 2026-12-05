@@ -185,6 +185,7 @@ def make_launch_launcher(tmp_path):
             logs.append((core, message)) or False
         ),
         _claim_runtime_start=lambda core: True,
+        get_question_bank_ai_config=lambda: None,
         _get_runtime_process_service=lambda: FakeProcessService(),
         _build_encoding_candidates=lambda *names: tuple(names),
     )
@@ -192,6 +193,11 @@ def make_launch_launcher(tmp_path):
     service.environment_state = lambda **_kw: {"ready": True, "version": "0.1.5"}
     service.session_state = lambda **_kw: {"logged_in": True}
     launcher._get_zhs_service = lambda: service
+    from 统一启动器 import UnifiedLauncher
+    launcher.get_question_bank_provider_config = lambda: {
+        "yanxi_enabled": False, "yanxi_token": "", "yanxi_url": "", "yanxi_info_url": "",
+    }
+    launcher._sync_zhs_runtime_settings = lambda: UnifiedLauncher._sync_zhs_runtime_settings(launcher)
     launcher.started = started
     launcher.logs = logs
     return launcher
@@ -201,15 +207,62 @@ def test_start_zhs_passes_every_selected_course_to_the_process(tmp_path):
     from src.core_launch_service import CoreLaunchService
 
     launcher = make_launch_launcher(tmp_path)
+    launcher.get_question_bank_ai_config = lambda: {
+        "url": "https://example.invalid/v1/chat/completions", "model": "example", "api_key": "secret",
+    }
+    service = launcher._get_zhs_service()
+    service.save_settings({"question_bank": {"token": "keep-me"}})
     started = CoreLaunchService(launcher).start_zhs(
         action="play", courses=[zhidao(1000006293), zhidao(1000006282)],
     )
     assert started is True
+    settings = service.load_settings()
+    assert settings["ai"]["base_url"] == "https://example.invalid/v1"
+    assert settings["ai"]["use_builtin_ai"] is False
+    assert settings["ai"]["model"] == "example"
+    assert settings["question_bank"]["token"] == "keep-me"
+    assert service.load_settings(2)["ai"]["use_builtin_ai"] is True
     command = launcher.started[0]["command"]
     assert command[1:] == [
         "-m", "zhs", "play", "--type", "zhidao",
         "-c", "1000006293", "-c", "1000006282",
     ]
+
+
+def test_yanxi_sync_persists_disabled_and_enabled_states_and_preserves_other_fields(tmp_path):
+    service, _ = make_service(tmp_path)
+    service.save_settings({"question_bank": {
+        "token": "original", "query_url": "https://old.invalid/query",
+        "info_url": "https://old.invalid/info",
+    }})
+    service.save_settings({"question_bank": {"token": "another-account"}}, 2)
+    service.apply_question_bank_yanxi({"token": ""})
+    assert service.load_settings()["question_bank"]["token"] == "original"
+    config = {"token": "Bearer \t'new-credential'", "enabled": False,
+              "url": "https://new.invalid/query", "info_url": "https://new.invalid/info"}
+    service.apply_question_bank_yanxi(config)
+    config["enabled"] = True
+    service.apply_question_bank_yanxi(config)
+    bank = service.load_settings()["question_bank"]
+    assert bank["enabled"] is True
+    assert bank["token"] == "new-credential"
+    assert bank["query_url"] == "https://new.invalid/query"
+    assert bank["info_url"] == "https://new.invalid/info"
+    assert bank["scopes"] == service.default_settings()["question_bank"]["scopes"]
+    assert service.load_settings(2)["question_bank"]["token"] == "another-account"
+
+
+def test_start_request_resyncs_settings_even_when_zhs_is_running(tmp_path):
+    from src.core_launch_service import CoreLaunchService
+
+    launcher = make_launch_launcher(tmp_path)
+    launcher.running["zhs"] = True
+    launcher.get_question_bank_provider_config = lambda: {
+        "yanxi_enabled": True, "yanxi_token": "new-credential", "yanxi_url": "", "yanxi_info_url": "",
+    }
+    assert CoreLaunchService(launcher).start_zhs()
+    assert launcher._get_zhs_service().load_settings()["question_bank"]["token"] == "new-credential"
+    assert not launcher.started
 
 
 def test_start_zhs_starts_runtime_prepare_when_environment_missing(tmp_path):

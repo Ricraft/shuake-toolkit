@@ -110,6 +110,135 @@ class QuestionBankControllerTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertEqual(controller.get_settings(), original)
 
+    def test_provider_settings_load_and_mask_without_overwriting_tokens(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller, _logs = self.make_controller(temp_dir)
+            self.assertFalse(controller.get_settings()["third_party_enabled"])
+            self.assertEqual(controller.get_settings()["third_party_timeout"], 8)
+            self.assertFalse(controller.update_settings({"yanxi_enabled": True})["ok"])
+
+            settings = controller.get_settings()
+            settings.update(
+                third_party_enabled=True, yanxi_enabled=True, yanxi_token="tk_example_abcd",
+                third_party_order=["zerror_official", "yanxi"],
+            )
+            result = controller.update_settings(settings)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["provider_token_masks"]["yanxi_token"], "tk_****abcd")
+            self.assertTrue(controller.update_settings(controller.get_settings())["ok"])
+            saved = json.loads(controller.config_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["yanxi_token"], "tk_example_abcd")
+            saved["third_party_order"] = ["zerror_official", "invalid", "zerror_official", "yanxi"]
+            controller.config_path.write_text(json.dumps(saved), encoding="utf-8")
+
+            reloaded, _logs = self.make_controller(temp_dir)
+            self.assertEqual(reloaded.get_settings()["yanxi_token"], "tk_****abcd")
+            self.assertEqual(reloaded.get_settings()["third_party_order"], ["zerror_official", "yanxi"])
+            self.assertFalse(reloaded.update_settings({"third_party_order": ["invalid"]})["ok"])
+
+    def test_provider_apply_failure_restores_file_and_unmasked_runtime_config(self):
+        runtime_settings = []
+
+        def apply_provider_settings(settings):
+            if settings["yanxi_token"] == "new-secret":
+                raise RuntimeError(settings["yanxi_token"])
+            runtime_settings.append(settings)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller, logs = self.make_controller(temp_dir, configure_providers=apply_provider_settings)
+            self.assertTrue(controller.update_settings({"yanxi_token": "old-secret"})["ok"])
+            original_file = controller.config_path.read_bytes()
+            original_settings = controller.get_settings()
+
+            result = controller.update_settings({"yanxi_token": "new-secret"})
+
+            self.assertFalse(result["ok"])
+            self.assertNotIn("new-secret", str(result) + str(logs))
+            self.assertEqual(controller.config_path.read_bytes(), original_file)
+            self.assertEqual(controller.get_settings(), original_settings)
+            self.assertEqual(runtime_settings[-1]["yanxi_token"], "old-secret")
+
+    def test_import_updates_only_valid_provider_and_returns_masked_settings(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller, logs = self.make_controller(temp_dir)
+            self.assertTrue(controller.update_settings({
+                "port": 8091, "auto_start": False, "ai_enabled": True, "ai_model": "keep-me",
+                "zerror_official_token": "ze_original_0101",
+            })["ok"])
+            original = controller.get_settings()
+            data = [
+                {"url": "https://tk.enncy.cn/query?token=tk_new_1234"},
+                {"url": "https://api.zaizhexue.top/other", "headers": {"Authorization": "Bearer TOKEN"}},
+            ]
+            result = controller.import_provider_config({"text": json.dumps(data)})
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["imported"], {
+                "yanxi": {"token_mask": "tk_****1234", "url": "https://tk.enncy.cn/query"},
+            })
+            self.assertEqual(len(result["warnings"]), 1)
+            self.assertNotIn("tk_new_1234", str(result) + str(logs))
+            self.assertEqual(controller.get_settings(), {
+                **original, "third_party_enabled": True,
+                "yanxi_enabled": True, "yanxi_token": "tk_****1234",
+            })
+            disk = json.loads(controller.config_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk["yanxi_token"], "tk_new_1234")
+            self.assertEqual(disk["zerror_official_token"], "ze_original_0101")
+
+    def test_import_with_no_valid_provider_leaves_settings_unchanged(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller, _logs = self.make_controller(temp_dir)
+            initial = controller.get_settings()
+            unrelated = controller.import_provider_config({"text": '{"foo":"bar"}'})
+            self.assertFalse(unrelated["ok"])
+            self.assertIn("没有识别到", unrelated["message"])
+            placeholder = controller.import_provider_config({
+                "text": '{"url":"https://tk.enncy.cn/query?token=xxx"}',
+            })
+            self.assertFalse(placeholder["ok"])
+            self.assertIn("占位符", placeholder["warnings"][0])
+            self.assertEqual(controller.get_settings(), initial)
+            self.assertFalse(controller.config_path.exists())
+
+    def test_import_rolls_back_memory_and_file_if_save_fails(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller, _logs = self.make_controller(temp_dir)
+            self.assertTrue(controller.update_settings({"yanxi_token": "tk_old_4567"})["ok"])
+            original = controller.config_path.read_bytes()
+            settings = controller.get_settings()
+
+            def failed_save():
+                controller.config_path.write_bytes(b"partial")
+                return False
+
+            with patch.object(controller, "_save_settings", side_effect=failed_save):
+                result = controller.import_provider_config({
+                    "text": '{"url":"https://tk.enncy.cn/query?token=tk_new_1234"}',
+                })
+
+            self.assertFalse(result["ok"])
+            self.assertEqual(controller.config_path.read_bytes(), original)
+            self.assertEqual(controller.get_settings(), settings)
+
+    def test_import_rolls_back_if_apply_fails_and_restores_absent_file(self):
+        applied = []
+
+        def configure(settings):
+            applied.append(settings["yanxi_token"])
+            if settings["yanxi_token"]:
+                raise RuntimeError(settings["yanxi_token"])
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller, logs = self.make_controller(temp_dir, configure_providers=configure)
+            result = controller.import_provider_config({
+                "text": '{"url":"https://tk.enncy.cn/query?token=tk_new_1234"}',
+            })
+            self.assertFalse(result["ok"])
+            self.assertNotIn("tk_new_1234", str(result) + str(logs))
+            self.assertFalse(controller.config_path.exists())
+            self.assertFalse(controller.get_settings()["third_party_enabled"])
+            self.assertEqual(applied, ["", "tk_new_1234", ""])
+
     def test_write_failure_rolls_back_in_memory_settings(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             controller, _logs = self.make_controller(temp_dir)

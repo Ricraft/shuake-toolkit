@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from src.core_runtime_locator import CoreRuntimeLocator
 
@@ -53,6 +54,21 @@ class CoreRuntimeLocatorTests(unittest.TestCase):
                 locator.find_autovisor_path(),
                 os.path.normpath(standard_autovisor),
             )
+
+    def test_external_yatori_install_is_preferred_when_present(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            base = root / "checkout"
+            local = base / "Yatori"
+            external = root / "programs" / "Yatori"
+            local.mkdir(parents=True)
+            (local / "yatori-go-console.exe").touch()
+            locator = self._locator(base)
+            with patch("src.core_runtime_locator.external_yatori_path", return_value=str(external)):
+                self.assertEqual(locator.find_yatori_path(), str(local))
+                external.mkdir(parents=True)
+                (external / "yatori-go-console.exe").touch()
+                self.assertEqual(locator.find_yatori_path(), str(external))
 
     def test_nested_and_alternate_installations_are_discovered(self):
         with tempfile.TemporaryDirectory() as temp_dir:

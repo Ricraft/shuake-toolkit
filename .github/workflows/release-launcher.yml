@@ -60,7 +60,7 @@ jobs:
             --junitxml=.runtime/test-results/launcher-release.xml
 
       - name: JavaScript syntax check
-        run: node --check web/app.js
+        run: node --check web/app.js && node --check web/onboarding.js
 
       - name: Upload regression report
         if: always()

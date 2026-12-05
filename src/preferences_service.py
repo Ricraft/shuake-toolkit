@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
@@ -35,7 +36,44 @@ DEFAULT_PREFERENCES = {
     "tianyiPersona": "",
     "achievements": {},
     "achievementResetToken": 0,
+    "onboardingState": {
+        "completedVersion": "", "dismissedVersion": "", "startedVersion": "",
+        "skippedSteps": [], "step": 0, "core": "", "existingInstall": False,
+    },
+    "zhsSelectedCourses": None,
 }
+
+
+def normalize_onboarding_state(value):
+    if not isinstance(value, dict):
+        return deepcopy(DEFAULT_PREFERENCES["onboardingState"])
+    result = deepcopy(DEFAULT_PREFERENCES["onboardingState"])
+    for key in ("completedVersion", "dismissedVersion", "startedVersion"):
+        version = value.get(key)
+        if isinstance(version, str) and len(version) <= 64 and all(
+            char.isascii() and (char.isalnum() or char in ".+-") for char in version
+        ):
+            result[key] = version
+    steps = value.get("skippedSteps")
+    if isinstance(steps, list):
+        result["skippedSteps"] = sorted({step for step in steps if type(step) is int and 1 <= step <= 4})
+    step = value.get("step")
+    if type(step) is int and 0 <= step <= 4:
+        result["step"] = step
+    if value.get("core") in ("yatori", "autovisor", "zhs"):
+        result["core"] = value["core"]
+    result["existingInstall"] = value.get("existingInstall") is True
+    return result
+
+
+def normalize_zhs_course_keys(value):
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError("ZHS 课程选项必须是课程 ID 列表")
+    return list(dict.fromkeys(
+        item for item in value if isinstance(item, str) and re.fullmatch(r"[\w-]+:[\w-]+:[\w-]*", item)
+    ))
 
 
 def normalize_batch_targets(value):
@@ -91,6 +129,13 @@ class PreferencesService:
                 stored = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(stored, dict):
                     values.update(deepcopy(stored))
+                    values["onboardingState"] = normalize_onboarding_state(values["onboardingState"])
+                    if stored and "onboardingState" not in stored:
+                        values["onboardingState"]["existingInstall"] = True
+                    try:
+                        values["zhsSelectedCourses"] = normalize_zhs_course_keys(values["zhsSelectedCourses"])
+                    except ValueError:
+                        values["zhsSelectedCourses"] = None
                     try:
                         values["batchTargets"] = normalize_batch_targets(values["batchTargets"])
                     except ValueError:
@@ -144,6 +189,10 @@ class PreferencesService:
 
         try:
             normalized_payload = deepcopy(payload)
+            if "onboardingState" in normalized_payload:
+                normalized_payload["onboardingState"] = normalize_onboarding_state(normalized_payload["onboardingState"])
+            if "zhsSelectedCourses" in normalized_payload:
+                normalized_payload["zhsSelectedCourses"] = normalize_zhs_course_keys(normalized_payload["zhsSelectedCourses"])
             if "batchTargets" in normalized_payload:
                 normalized_payload["batchTargets"] = normalize_batch_targets(normalized_payload["batchTargets"])
             if "yatoriMaxRuntimeMinutes" in normalized_payload:

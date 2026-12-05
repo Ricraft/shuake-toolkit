@@ -9,6 +9,8 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 
+from src.core_manager import CoreManager
+
 
 def _empty_install_progress() -> dict:
     """Idle install-progress snapshot consumed by the Web update dialog."""
@@ -23,6 +25,7 @@ def _empty_install_progress() -> dict:
         "mode": "",
         "message": "",
         "version": "",
+        "operation": "",
         "updated_at": 0.0,
     }
 
@@ -114,6 +117,7 @@ class UpdateController:
         get_autovisor_version: Callable[[], str],
         schedule: Callable[[int, Callable[[], None]], None],
         run_async: Callable[[Callable[[], None]], None] = _run_in_background,
+        stop_core: Callable[[str], bool] | None = None,
     ):
         self.core_manager = core_manager
         self.log = log
@@ -125,6 +129,7 @@ class UpdateController:
         self.get_autovisor_version = get_autovisor_version
         self.schedule = schedule
         self.run_async = run_async
+        self.stop_core = stop_core
 
         self.yatori_update_info = None
         self.autovisor_update_info = None
@@ -135,6 +140,7 @@ class UpdateController:
         self.autovisor_checking = False
         self.zhs_checking = False
         self._yatori_confirmation = None
+        self._yatori_rollback_confirmation = None
         self._lock = threading.RLock()
         self._install_progress = _empty_install_progress()
 
@@ -368,6 +374,42 @@ class UpdateController:
 
     def handle_explicit_yatori_result(self, result) -> None:
         self._prepare_yatori_update_confirmation_result(result)
+
+    def prepare_yatori_rollback_confirmation(self, tag=CoreManager.YATORI_ROLLBACK_TARGET):
+        if not self.core_manager:
+            return {"ok": False, "message": "核心管理器初始化失败"}
+        with self._lock:
+            if self.installing or self.yatori_checking:
+                return {"ok": False, "message": "版本检查或安装正在进行中，请勿重复操作"}
+            self.yatori_checking = True
+            self._yatori_rollback_confirmation = None
+        try:
+            release = self.core_manager.get_yatori_release_by_tag(tag)
+            if not release:
+                return {"ok": False, "message": "无法获取通过校验的 Yatori 回退版本"}
+            current = self.core_manager.local_versions.get("yatori") or "未知"
+            token = secrets.token_urlsafe(24)
+            with self._lock:
+                self._yatori_rollback_confirmation = {"token": token, "release_info": copy.deepcopy(release)}
+            return {"ok": True, "rollbackDialog": {
+                "currentVersion": current, "targetVersion": release["version"],
+                "assetName": release["asset_name"], "publishedAt": release.get("published_at"),
+                "releaseNotes": release.get("body") or "该版本暂未提供更新说明。",
+                "confirmationToken": token, "isRollback": True,
+            }}
+        finally:
+            with self._lock:
+                self.yatori_checking = False
+
+    def install_yatori_rollback_confirmed_async(self, confirmation_token) -> bool:
+        with self._lock:
+            confirmation = self._yatori_rollback_confirmation
+            if not confirmation or not isinstance(confirmation_token, str) or not confirmation_token.isascii():
+                return False
+            if not secrets.compare_digest(confirmation_token, confirmation["token"]):
+                return False
+            self._yatori_rollback_confirmation = None
+            return self._install_async("yatori", confirmation["release_info"], stop_running=True)
 
     def install_yatori_async(self, release_info=None) -> bool:
         return self._install_async("yatori", release_info)
@@ -686,9 +728,10 @@ class UpdateController:
     def install_zhs_async(self, release_info=None) -> bool:
         return self._install_async("zhs", release_info)
 
-    def _install_async(self, core: str, release_info=None) -> bool:
+    def _install_async(self, core: str, release_info=None, *, stop_running=False) -> bool:
         labels = {"yatori": "Yatori", "autovisor": "Autovisor", "zhs": "ZHS"}
         label = labels.get(core, core)
+        operation = "回退" if stop_running else "更新"
         if not self.core_manager:
             self.show_error("系统错误", "核心管理器初始化失败")
             return False
@@ -703,7 +746,7 @@ class UpdateController:
             return False
 
         with self._lock:
-            if self.is_core_running(core):
+            if self.is_core_running(core) and not (stop_running and self.stop_core):
                 self.show_warning(f"{label} 更新", f"{label} 正在运行或准备中，请停止任务并等待准备完成后再更新。")
                 return False
             if (
@@ -729,6 +772,7 @@ class UpdateController:
             mode="",
             message="",
             version=str(release_info.get("version") or ""),
+            operation="rollback" if stop_running else "update",
         )
 
         def on_progress(info):
@@ -769,6 +813,15 @@ class UpdateController:
             success = False
             error = None
             try:
+                if stop_running and self.is_core_running(core):
+                    self._update_install_progress(message=f"正在等待 {label} 停止…")
+                    if not self.stop_core or not self.stop_core(core):
+                        raise RuntimeError(f"无法停止 {label}，回退已取消")
+                    deadline = time.monotonic() + 15
+                    while self.is_core_running(core) and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    if self.is_core_running(core):
+                        raise RuntimeError(f"{label} 尚未退出，回退已取消")
                 installer = getattr(self.core_manager, f"install_{core}")
                 success = bool(installer(release_info, on_progress))
             except Exception as exc:
@@ -789,10 +842,13 @@ class UpdateController:
                     self._update_install_progress(
                         phase="completed",
                         percent=100.0,
-                        message=f"{label} 更新完成",
+                        message=f"{label} {operation}完成",
                     )
                     self.log(f"✅ {label} 核心处理完成")
-                    self.show_info(f"{label} 更新", f"{label} 核心已成功安装/更新。")
+                    self.show_info(
+                        f"{label} {operation}",
+                        f"{label} 核心已成功回退。" if stop_running else f"{label} 核心已成功安装/更新。",
+                    )
                 else:
                     message = str(error) if error else "下载或安装失败"
                     self._update_install_progress(
@@ -801,7 +857,7 @@ class UpdateController:
                     )
                     self.log(f"❌ {label} 安装失败: {message}")
                     self.show_error(
-                        f"{label} 更新",
+                        f"{label} {operation}",
                         f"{message}\n\n请检查网络设置或稍后重试。",
                     )
 

@@ -60,6 +60,12 @@ class WebLauncherAPI:
     def save_qb_settings(self, payload):
         return self._launcher.save_qb_settings_from_web(payload)
 
+    def test_question_bank_provider(self, payload):
+        return self._launcher.test_question_bank_provider_from_web(payload)
+
+    def import_qb_provider_config(self, payload):
+        return self._launcher.import_qb_provider_config_from_web(payload)
+
     def get_autovisor_courses(self, account_index=0):
         return self._launcher.get_autovisor_courses_from_web(
             account_index,

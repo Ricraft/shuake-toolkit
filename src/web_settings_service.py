@@ -6,6 +6,7 @@ from copy import deepcopy
 from threading import RLock
 
 from src.atomic_io import capture_file_state, restore_file_state
+from src.question_bank_providers import validate_provider_settings
 
 
 class SettingsValidationError(ValueError):
@@ -64,6 +65,10 @@ class WebSettingsService:
             raise SettingsValidationError(
                 "题库端口必须在 1024 到 65535 之间"
             )
+        try:
+            validate_provider_settings(qb_data)
+        except ValueError as exc:
+            raise SettingsValidationError(str(exc)) from exc
 
     def _normalize_autovisor(self, autovisor_data):
         launcher = self.launcher
@@ -189,15 +194,10 @@ class WebSettingsService:
         yatori_data = payload.get("yatori")
         autovisor_data = payload.get("autovisor")
         qb_data = payload.get("questionbank")
-        if not isinstance(yatori_data, dict):
-            yatori_data = launcher._load_yatori_config_data()
-        if not isinstance(autovisor_data, dict):
-            autovisor_data = launcher._load_autovisor_config_data()
-
         self._validate_question_bank_payload(qb_data)
         return (
-            self._merge_yatori(yatori_data),
-            self._normalize_autovisor(autovisor_data),
+            self._merge_yatori(yatori_data) if isinstance(yatori_data, dict) else None,
+            self._normalize_autovisor(autovisor_data) if isinstance(autovisor_data, dict) else None,
             qb_data if isinstance(qb_data, dict) else None,
         )
 
@@ -213,10 +213,11 @@ class WebSettingsService:
             self._log(f"启动器配置准备失败: {exc}")
             return self._failure(f"配置数据处理失败: {exc}")
 
-        config_paths = [
-            launcher._get_yatori_config_path(),
-            launcher._get_autovisor_config_path(),
-        ]
+        config_paths = []
+        if yatori_data is not None:
+            config_paths.append(launcher._get_yatori_config_path())
+        if autovisor_data is not None:
+            config_paths.append(launcher._get_autovisor_config_path())
         if qb_data is not None:
             config_paths.append(launcher.question_bank.config_path)
         try:
@@ -226,13 +227,13 @@ class WebSettingsService:
                 f"无法读取现有配置，已取消保存: {exc}"
             )
 
-        previous_multi_mode = launcher._get_autovisor_multi_mode()
+        previous_multi_mode = launcher._get_autovisor_multi_mode() if autovisor_data is not None else None
         try:
-            launcher._save_yatori_config_data(yatori_data)
-            launcher._save_autovisor_config_data(autovisor_data)
-            launcher._set_autovisor_multi_mode(
-                autovisor_data["multi_mode"]
-            )
+            if yatori_data is not None:
+                launcher._save_yatori_config_data(yatori_data)
+            if autovisor_data is not None:
+                launcher._save_autovisor_config_data(autovisor_data)
+                launcher._set_autovisor_multi_mode(autovisor_data["multi_mode"])
             # Question-bank persistence can restart its live server. Keep it
             # last so no fallible launcher mutation follows a successful
             # runtime update.
@@ -248,7 +249,8 @@ class WebSettingsService:
         except Exception as exc:
             rollback_errors = []
             try:
-                launcher._set_autovisor_multi_mode(previous_multi_mode)
+                if previous_multi_mode is not None:
+                    launcher._set_autovisor_multi_mode(previous_multi_mode)
             except Exception as rollback_exc:
                 rollback_errors.append(
                     f"运行模式恢复失败: {rollback_exc}"
@@ -278,3 +280,7 @@ class WebSettingsService:
             except Exception as exc:
                 return self._failure(f"配置数据无法复制: {exc}")
             return self._save_transaction(payload_snapshot)
+
+    def import_provider_config(self, payload):
+        with self._lock:
+            return self.launcher.question_bank.import_provider_config(payload)

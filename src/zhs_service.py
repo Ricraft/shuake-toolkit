@@ -23,6 +23,10 @@ import time
 import tomllib
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit, urlunsplit
+
+from src.atomic_io import atomic_write_text
+from src.question_bank_providers import clean_token
 
 
 ACCOUNT_ID_DEFAULT = 1
@@ -145,6 +149,7 @@ class ZhsService:
         self.launcher = launcher
         self._env_cache: tuple[float, dict[str, Any]] | None = None
         self._env_lock = threading.Lock()
+        self._settings_lock = threading.RLock()
         self._login_lock = threading.Lock()
         self._closing = False
         self._logins: dict[int, dict[str, Any]] = {}
@@ -321,6 +326,7 @@ class ZhsService:
             },
             "ai": {
                 "enabled": True,
+                "use_builtin_ai": True,
                 "api_key": "",
                 "base_url": "https://api.openai.com/v1",
                 "model": "gpt-4o-mini",
@@ -357,18 +363,52 @@ class ZhsService:
         return merged
 
     def save_settings(self, payload: Mapping[str, Any] | None, account_id: Any = ACCOUNT_ID_DEFAULT) -> dict[str, Any]:
+        with self._settings_lock:
+            current = self.load_settings(account_id)
+            normalized = self._normalize_settings(payload or {})
+            merged = _deep_merge(current, normalized)
+            merged["qr"] = {"image_path": self.qr_image_path(account_id)}
+            self.ensure_account_dirs(account_id)
+            atomic_write_text(self.config_path(account_id), dump_toml(merged))
+            return merged
+
+    def apply_question_bank_ai(self, ai, account_id=ACCOUNT_ID_DEFAULT):
         current = self.load_settings(account_id)
-        normalized = self._normalize_settings(payload or {})
-        merged = _deep_merge(current, normalized)
-        merged["qr"] = {"image_path": self.qr_image_path(account_id)}
-        self.ensure_account_dirs(account_id)
-        text = dump_toml(merged)
-        path = self.config_path(account_id)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-        os.replace(tmp, path)
-        return merged
+        if ai is None:
+            return current
+        try:
+            url = urlsplit(ai["url"])
+        except ValueError:
+            url = None
+        path = url.path.rstrip("/") if url else ""
+        if not url or url.scheme not in {"http", "https"} or not url.hostname or not path.endswith(("/chat/completions", "/v1")):
+            self._log("ZHS 仅支持 OpenAI 兼容端点，继续使用现有 AI 配置")
+            return current
+        path = path.removesuffix("/chat/completions")
+        fields = {
+            "enabled": True, "use_builtin_ai": False, "api_key": ai["api_key"],
+            "base_url": urlunsplit(url._replace(path=path)), "model": ai["model"],
+        }
+        if all(current["ai"].get(key) == value for key, value in fields.items()):
+            return current
+        return self.save_settings({"ai": fields}, account_id)
+
+    def apply_question_bank_yanxi(self, config, account_id=ACCOUNT_ID_DEFAULT):
+        with self._settings_lock:
+            current = self.load_settings(account_id)
+            config = config or {}
+            token = clean_token(config.get("token"))
+            if not token or "*" in token:
+                return current
+            defaults = self.default_settings()["question_bank"]
+            fields = {
+                "enabled": bool(config.get("enabled")), "token": token,
+                "query_url": config.get("url") or defaults["query_url"],
+                "info_url": config.get("info_url") or defaults["info_url"],
+            }
+            if all(current["question_bank"].get(key) == value for key, value in fields.items()):
+                return current
+            return self.save_settings({"question_bank": fields}, account_id)
 
     def _normalize_settings(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -407,6 +447,8 @@ class ZhsService:
             section = {}
             if "enabled" in ai:
                 section["enabled"] = _to_bool(ai.get("enabled"), True)
+            if "use_builtin_ai" in ai:
+                section["use_builtin_ai"] = _to_bool(ai.get("use_builtin_ai"), True)
             if "api_key" in ai:
                 section["api_key"] = _to_text(ai.get("api_key"))
             if "base_url" in ai:
@@ -423,7 +465,13 @@ class ZhsService:
             if "enabled" in bank:
                 section["enabled"] = _to_bool(bank.get("enabled"))
             if "token" in bank:
-                section["token"] = _to_text(bank.get("token"))
+                token = clean_token(bank.get("token"))
+                if "*" not in token:
+                    section["token"] = token
+            defaults = self.default_settings()["question_bank"]
+            for key in ("query_url", "info_url"):
+                if key in bank:
+                    section[key] = _to_text(bank[key], defaults[key])
             result["question_bank"] = section
 
         proxies = payload.get("proxies") or {}

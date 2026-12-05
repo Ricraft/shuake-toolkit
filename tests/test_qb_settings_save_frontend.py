@@ -65,3 +65,29 @@ def test_manual_save_owns_one_success_or_failure_notification():
     assert "题库配置已保存" in manual_source
     assert "题库设置保存失败" in manual_source
     assert "saveQbSettings().then" not in HTML
+
+
+def test_provider_fields_are_collected_and_restored():
+    gather_source = function_source("gatherQbSettings", "loadQbSettings")
+    load_source = function_source("loadQbSettings", "cancelPendingQbAutoSave")
+    for field in (
+        "third_party_enabled", "third_party_order", "third_party_timeout",
+        "yanxi_enabled", "yanxi_token", "yanxi_url", "yanxi_info_url",
+        "zerror_official_enabled", "zerror_official_token", "zerror_official_url",
+    ):
+        assert f"{field}:" in gather_source
+        assert f"settings.{field}" in load_source
+    assert 'id="qb-yanxi-token" type="password"' in HTML
+    assert 'id="qb-zerror-token" type="password"' in HTML
+    assert "测试会消耗 1 次调用" in HTML
+
+
+def test_provider_import_runs_after_pending_saves_and_updates_masked_fields():
+    source = function_source("importQbProviderConfig", "testQuestionBankProvider")
+    assert 'id="qb-import-text"' in HTML
+    assert 'onclick="importQbProviderConfig()"' in HTML
+    assert "Promise.all([qbSettingsSaveTail, settingsSaveTail])" in source
+    assert "apiCall('import_qb_provider_config', {text})" in source
+    assert ".value = info.token_mask" in source
+    assert "input.value = ''" in source
+    assert "autoSaveQbSettings()" not in source

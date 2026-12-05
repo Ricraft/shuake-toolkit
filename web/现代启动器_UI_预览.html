@@ -25,6 +25,7 @@
         })();
     </script>
     <link href="styles.css" rel="stylesheet">
+    <link href="onboarding.css?v=20261205c" rel="stylesheet">
 </head>
 <body>
     <!-- ============ 侧栏 ============ -->
@@ -97,6 +98,10 @@
         <main class="main-content">
             <!-- ===== 中控台 ===== -->
             <div id="view-dashboard" class="view-page active">
+                <div id="onboarding-resume-card" class="glass-card onboarding-resume" hidden>
+                    <span>启动引导还有设置待完成</span>
+                    <button id="onboarding-resume-btn" class="btn btn-outline" type="button">继续设置</button>
+                </div>
                 <div id="launcher-update-result" class="glass-card mb-5" hidden role="status" aria-live="polite" style="padding: 1rem;">
                     <strong id="launcher-update-result-title"></strong>
                     <p id="launcher-update-result-detail" class="text-xs mt-2"></p>
@@ -147,6 +152,7 @@
                             <button class="btn btn-outline" onclick="openYatoriUpdateDialog()">
                                 <i class="fas fa-cloud-arrow-down"></i> 更新
                             </button>
+                            <button class="btn btn-outline" onclick="openYatoriRollbackDialog()">版本回退</button>
                         </div>
                     </div>
 
@@ -601,6 +607,7 @@
                             <h3 class="font-bold text-sm">AI 模型配置</h3>
                         </div>
                         <p class="text-xs" style="color: var(--text-muted);">只有在账号选择自动考试时才会用到这里的模型配置</p>
+                        <p class="text-xs" style="color: var(--text-muted);">核心启动时优先使用题库页已启用且填写完整的 AI 配置，重启核心后生效。</p>
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <div class="input-group">
                                 <span class="input-label">AI 提供商</span>
@@ -795,6 +802,7 @@
                     <details class="glass-card">
                         <summary class="font-bold text-sm" style="cursor:pointer;color: var(--text-primary);"><i class="fas fa-robot"></i> 自动答题（AI / 题库）</summary>
                         <div class="flex flex-col gap-4" style="margin-top:16px;">
+                            <p class="text-xs" style="color: var(--text-muted);">核心启动时优先使用题库页已启用且填写完整的 OpenAI 兼容 AI 配置，重启核心后生效。</p>
                             <div class="flex items-center gap-3">
                                 <label class="switch"><input id="z-ai-enabled" type="checkbox" checked><span class="slider"></span></label>
                                 <span class="text-sm" style="color: var(--text-secondary);">启用 AI 答题（AI 课程 / 作业 / 考试）</span>
@@ -859,8 +867,12 @@
                                 <span class="text-sm" style="color: var(--text-secondary);">启用第三方题库（tk.enncy.cn）</span>
                             </div>
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                <div class="input-group"><span class="input-label">题库 Token</span><input id="z-qb-token" type="text" class="input-field" placeholder="题库 token"></div>
+                                <div class="input-group"><span class="input-label">题库 Token</span><input id="z-qb-token" type="password" class="input-field" placeholder="题库 token" autocomplete="off"></div>
                                 <div class="input-group"><span class="input-label">题库查询地址</span><input id="z-qb-url" type="text" class="input-field" value="https://tk.enncy.cn/query"></div>
+                                <div class="input-group">
+                                    <button type="button" id="z-qb-test-btn" class="qb-test-btn" onclick="testZhsQuestionBank()">测试并查看额度</button>
+                                    <div id="z-qb-test-result" class="qb-test-result" role="status" hidden></div>
+                                </div>
                             </div>
                             <div class="flex items-center gap-3 flex-wrap">
                                 <button class="btn btn-primary btn-sm" onclick="saveZhsSettings()"><i class="fas fa-floppy-disk"></i> 保存 ZHS 配置</button>
@@ -1025,6 +1037,96 @@
                             </div>
                         </div>
 
+                        <div class="glass-card qb-ai-card">
+                            <div class="qb-card-header">
+                                <i class="fas fa-cloud"></i>
+                                <span>第三方题库</span>
+                            </div>
+                            <p class="qb-section-desc">本地题库和缓存未命中时，按优先级查询已启用的第三方题库。Token 以明文保存在本机 data/qb_config.json。</p>
+                            <div class="qb-third-party-disclaimer" role="note">
+                                <i class="fas fa-circle-exclamation" aria-hidden="true"></i>
+                                <span>声明：言希题库和 Zerror 题库均为第三方题库，与本项目无关。</span>
+                            </div>
+                            <div class="qb-ai-grid">
+                                <label class="qb-label qb-input-full">
+                                    <input id="qb-tp-enabled" type="checkbox" onchange="syncThirdPartyUi();autoSaveQbSettings()">
+                                    启用第三方题库
+                                </label>
+                                <details class="qb-import-box qb-input-full">
+                                    <summary>从配置文本一键导入</summary>
+                                    <label class="qb-label" for="qb-import-text">言希或 Zerror 官方配置</label>
+                                    <textarea id="qb-import-text" class="qb-input" rows="6" autocomplete="off" spellcheck="false"
+                                        placeholder="粘贴文档中的整段配置，可同时包含两家题库、中文标题和代码块。"></textarea>
+                                    <div class="qb-import-actions">
+                                        <button type="button" id="qb-import-btn" class="qb-test-btn" onclick="importQbProviderConfig()">识别并导入</button>
+                                        <span id="qb-import-result" class="qb-hint" role="status"></span>
+                                    </div>
+                                    <p class="qb-hint">有效配置会直接保存并启用。导入后 Token 显示为掩码，保留掩码即可继续使用。</p>
+                                </details>
+
+                                <div id="qb-tp-settings" class="qb-ai-grid qb-input-full qb-tp-settings">
+                                    <div class="qb-input-group">
+                                        <label class="qb-label" for="qb-tp-order">查询优先级</label>
+                                        <select id="qb-tp-order" class="qb-input" onchange="syncThirdPartyUi();autoSaveQbSettings()">
+                                            <option value="yanxi">言希优先</option>
+                                            <option value="zerror_official">Zerror 官方优先</option>
+                                        </select>
+                                    </div>
+                                    <div class="qb-input-group">
+                                        <label class="qb-label" for="qb-tp-timeout">单个题库超时（秒）</label>
+                                        <input id="qb-tp-timeout" type="number" min="1" max="60" step="1" value="8" class="qb-input" onchange="autoSaveQbSettings()">
+                                        <p class="qb-hint">两家合计最多等待约 15 秒</p>
+                                    </div>
+
+                                    <label class="qb-label qb-tp-toggle">
+                                        <input id="qb-yanxi-enabled" type="checkbox" onchange="syncThirdPartyUi();autoSaveQbSettings()">
+                                        启用言希
+                                    </label>
+                                    <label class="qb-label qb-tp-toggle">
+                                        <input id="qb-zerror-enabled" type="checkbox" onchange="syncThirdPartyUi();autoSaveQbSettings()">
+                                        启用 Zerror 官方
+                                    </label>
+
+                                    <div class="qb-input-group">
+                                        <label class="qb-label" for="qb-yanxi-token">言希 Token</label>
+                                        <input id="qb-yanxi-token" type="password" maxlength="256" autocomplete="off" class="qb-input" onchange="autoSaveQbSettings()">
+                                        <p class="qb-hint">在言希个人中心 → 更多配置中获取</p>
+                                    </div>
+                                    <div class="qb-input-group">
+                                        <label class="qb-label" for="qb-zerror-token">Zerror 官方 Token</label>
+                                        <input id="qb-zerror-token" type="password" maxlength="256" autocomplete="off" class="qb-input" onchange="autoSaveQbSettings()">
+                                        <p class="qb-hint">登录 tiku.zerror.cc，在「我的 → 题库配置」中获取</p>
+                                    </div>
+
+                                    <div class="qb-input-group">
+                                        <label class="qb-label" for="qb-yanxi-url">言希查询地址</label>
+                                        <input id="qb-yanxi-url" type="url" value="https://tk.enncy.cn/query" class="qb-input" onchange="autoSaveQbSettings()">
+                                    </div>
+                                    <div class="qb-input-group">
+                                        <label class="qb-label" for="qb-zerror-url">Zerror 官方查询地址</label>
+                                        <input id="qb-zerror-url" type="url" value="https://api.zaizhexue.top/api/query" class="qb-input" onchange="autoSaveQbSettings()">
+                                    </div>
+
+                                    <div class="qb-input-group">
+                                        <label class="qb-label" for="qb-yanxi-info-url">言希额度查询地址</label>
+                                        <input id="qb-yanxi-info-url" type="url" value="https://tk.enncy.cn/info" class="qb-input" onchange="autoSaveQbSettings()">
+                                    </div>
+                                    <div class="qb-input-group qb-tp-note">
+                                        <p class="qb-hint">Zerror 官方不提供额度查询接口；测试会消耗 1 次调用。</p>
+                                    </div>
+
+                                    <div class="qb-input-group">
+                                        <button type="button" class="qb-test-btn" id="qb-yanxi-test-btn" onclick="testQuestionBankProvider('yanxi', 'yanxi')">测试并查看额度</button>
+                                        <div class="qb-test-result" id="qb-yanxi-test-result" role="status" style="display: none"></div>
+                                    </div>
+                                    <div class="qb-input-group">
+                                        <button type="button" class="qb-test-btn" id="qb-zerror-test-btn" onclick="testQuestionBankProvider('zerror_official', 'zerror')">测试查询</button>
+                                        <div class="qb-test-result" id="qb-zerror-test-result" role="status" style="display: none"></div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
                         <!-- 数据统计卡片 -->
                         <div class="glass-card qb-stats-card">
                             <div class="qb-card-header">
@@ -1057,7 +1159,7 @@
                                     </div>
                                     <div class="qb-stat-info">
                                         <div class="qb-stat-value" id="qb-stat-local">0</div>
-                                        <div class="qb-stat-label">手动录入</div>
+                                        <div class="qb-stat-label">非 AI 缓存</div>
                                     </div>
                                 </div>
                                 <div class="qb-stat-item">
@@ -1206,7 +1308,7 @@
                                     </div>
                                     <div class="qb-action-info">
                                         <span class="qb-action-title">保存配置</span>
-                                        <span class="qb-action-desc" id="qb-save-status">AI配置将自动保存</span>
+                                        <span class="qb-action-desc" id="qb-save-status">题库配置将自动保存</span>
                                     </div>
                                 </button>
                             </div>
@@ -1253,6 +1355,9 @@
             </div>
             <!-- ===== 软件设置 ===== -->
             <div id="view-preferences" class="view-page">
+                <div class="onboarding-resume">
+                    <button id="onboarding-manual-btn" class="btn btn-outline" type="button">重新运行启动引导</button>
+                </div>
                 <div class="section-header">
                     <div>
                         <h1 class="section-title">软件设置</h1>
@@ -1717,6 +1822,33 @@
         </div>
     </div>
 
+    <div id="yatori-rollback-modal" class="modal-overlay">
+        <div class="modal-box update-modal-box" role="dialog" aria-modal="true" aria-labelledby="yatori-rollback-title">
+            <div class="modal-title" id="yatori-rollback-title">Yatori 版本回退</div>
+            <p class="modal-desc">确认后会停止正在运行的 Yatori，替换核心文件并保留账号配置。回退后再次检查更新时，仍可升级到 v3.0.0-beta.2 或更新的版本。</p>
+            <div class="update-version-grid">
+                <div><span>当前版本</span><strong id="yatori-rollback-current"></strong></div>
+                <div><span>目标版本</span><strong id="yatori-rollback-target"></strong></div>
+                <div><span>发行资源</span><strong id="yatori-rollback-asset"></strong></div>
+                <div><span>发布时间</span><strong id="yatori-rollback-published"></strong></div>
+            </div>
+            <div class="update-notes-title">目标版本说明</div>
+            <pre class="update-release-notes" id="yatori-rollback-notes"></pre>
+            <div class="update-progress" id="yatori-rollback-progress" hidden>
+                <div class="update-progress-head">
+                    <span id="yatori-rollback-progress-label">正在下载</span>
+                    <strong id="yatori-rollback-progress-percent">0%</strong>
+                </div>
+                <div class="update-progress-track"><div class="update-progress-bar" id="yatori-rollback-progress-bar"></div></div>
+                <div class="update-progress-detail" id="yatori-rollback-progress-detail" role="status"></div>
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-outline" id="yatori-rollback-cancel-btn" onclick="closeYatoriRollbackModal()">取消</button>
+                <button type="button" class="btn btn-primary" id="yatori-rollback-confirm-btn" onclick="confirmYatoriRollback()">确认回退</button>
+            </div>
+        </div>
+    </div>
+
     <!-- 统一启动器更新确认弹窗 -->
     <div id="launcher-update-modal" class="modal-overlay">
         <div class="modal-box update-modal-box">
@@ -1923,6 +2055,48 @@
         </div>
     </div>
 
+    <div id="onboarding-overlay" class="onboarding-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+        <div class="onboarding-shell">
+            <header class="onboarding-header">
+                <div>
+                    <ol id="onboarding-steps" class="onboarding-steps" aria-label="引导进度">
+                        <li>核心与课程</li><li>AI 与题库</li><li>自动化</li><li>确认</li>
+                    </ol>
+                    <h2 id="onboarding-title" tabindex="-1">启动引导</h2>
+                </div>
+                <button id="ob-close" type="button" class="btn btn-outline">关闭</button>
+            </header>
+            <div class="onboarding-content">
+                <section data-onboarding-step="1">
+                    <div id="ob-cores" class="onboarding-cores"></div>
+                    <div id="ob-account"></div>
+                    <div id="ob-course-list" class="onboarding-courses" hidden></div>
+                </section>
+                <section data-onboarding-step="2" hidden id="ob-qb"></section>
+                <section data-onboarding-step="3" hidden id="ob-automation"></section>
+                <section data-onboarding-step="4" hidden id="ob-summary"></section>
+                <section id="ob-upgrade" hidden>
+                    <div class="onboarding-upgrade-actions">
+                        <button id="ob-highlights" class="btn btn-outline" type="button">查看新版本功能</button>
+                        <button id="ob-check" class="btn btn-outline" type="button">检查配置</button>
+                        <button id="ob-rerun" class="btn btn-outline" type="button">重新运行引导</button>
+                    </div>
+                    <div id="ob-upgrade-result" class="onboarding-upgrade-result" aria-live="polite"></div>
+                </section>
+            </div>
+            <footer class="onboarding-footer">
+                <p id="ob-error" role="alert" hidden></p>
+                <div class="onboarding-controls">
+                    <button id="ob-skip" type="button" class="btn btn-ghost">暂时跳过</button>
+                    <div>
+                        <button id="ob-back" type="button" class="btn btn-outline">上一步</button>
+                        <button id="ob-next" type="button" class="btn btn-primary">下一步</button>
+                    </div>
+                </div>
+            </footer>
+        </div>
+    </div>
     <script src="app.js"></script>
+    <script src="onboarding.js?v=20261205c"></script>
 </body>
 </html>

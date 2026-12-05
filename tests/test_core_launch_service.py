@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 from src.core_launch_service import CoreLaunchService
 from src.config_service import ConfigService
+from src import windows_integrity
 
 
 def test_batch_preflight_skips_unconfigured_yatori_without_launching_or_logging_in():
@@ -10,6 +11,16 @@ def test_batch_preflight_skips_unconfigured_yatori_without_launching_or_logging_
         _validate_yatori_runtime=ConfigService.validate_yatori_runtime,
     )
     assert '尚未配置' in CoreLaunchService(launcher).batch_skip_reason('yatori')
+
+
+def test_yatori_checks_both_launcher_and_executable_integrity(monkeypatch):
+    monkeypatch.setattr(windows_integrity, "current_integrity_level", lambda: 0x1000)
+    assert "启动器正以低完整性" in windows_integrity.yatori_integrity_error("core.exe")
+    monkeypatch.setattr(windows_integrity, "current_integrity_level", lambda: 0x2000)
+    monkeypatch.setattr(windows_integrity, "file_integrity_level", lambda _path: 0x1000)
+    assert "核心文件带有低完整性" in windows_integrity.yatori_integrity_error("core.exe")
+    monkeypatch.setattr(windows_integrity, "file_integrity_level", lambda _path: 0x2000)
+    assert windows_integrity.yatori_integrity_error("core.exe") is None
 
 
 def test_batch_preflight_zhs_checks_local_session_without_network_verification():

@@ -354,6 +354,7 @@ class WebStateService:
             "zhs_running": bool(running.get("zhs")),
             "yatori_version": yatori_version,
             "autovisor_version": autovisor_version,
+            "launcher_version": str(launcher.LAUNCHER_VERSION),
             "about_version": (
                 f"统一启动器 {launcher.LAUNCHER_VERSION} | "
                 f"Yatori {yatori_version} | Autovisor {autovisor_version}"

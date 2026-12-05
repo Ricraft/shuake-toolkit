@@ -14,7 +14,7 @@ import re
 import webbrowser
 from datetime import datetime
 from contextlib import nullcontext
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from src.ai_service import AIConnectivityService
 from src.application_bootstrap import (
@@ -106,7 +106,7 @@ class UnifiedLauncher:
     AUTOVISOR_SPEED_OPTIONS = ('1.0', '1.25', '1.5', '1.8')
     YATORI_DISPLAY_VERSION = "v2.6.2-beta.8"
     AUTOVISOR_DISPLAY_VERSION = "20260424 修复版"
-    LAUNCHER_VERSION = "v1.7.3"
+    LAUNCHER_VERSION = "v1.7.4"
     AUTOVISOR_UPDATE_CONTACT_MESSAGE = "请联系开发者进行核心更新。"
     ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
     PROGRESS_LINE_RE = re.compile(r"^(?P<desc>[^|%\r\n]+?)\s*\|.*?\|\s*(?P<percent>\d+%)\s*(?P<suffix>.*)$")
@@ -1615,8 +1615,43 @@ class UnifiedLauncher:
     def get_qb_settings_from_web(self):
         return self.question_bank.get_settings()
 
+    def get_question_bank_ai_config(self):
+        return self.question_bank.get_ai_runtime_config()
+
+    def get_question_bank_provider_config(self):
+        return self.question_bank.get_provider_runtime_config()
+
     def save_qb_settings_from_web(self, payload):
-        return self.question_bank.update_settings(payload)
+        with self.__dict__.setdefault("_web_settings_transaction_lock", threading.RLock()):
+            result = self.question_bank.update_settings(payload)
+            if result.get("ok"):
+                self._sync_saved_question_bank_settings(result)
+            return result
+
+    def _sync_saved_question_bank_settings(self, result):
+        try:
+            result["yatori_ai_synced"] = bool(self._sync_yatori_ai_settings())
+        except Exception as exc:
+            self.log_system(f"同步 Yatori 题库 AI 失败（{type(exc).__name__}）")
+        try:
+            self._sync_zhs_runtime_settings()
+        except Exception as exc:
+            self.log_system(f"同步 ZHS 题库设置失败（{type(exc).__name__}）")
+
+    def test_question_bank_provider_from_web(self, payload):
+        if isinstance(payload, dict) and payload.get("source") == "zhs" and payload.get("provider") == "yanxi":
+            service = self._get_zhs_service()
+            account = service.normalize_account_id(payload.get("accountIndex"))
+            bank = service.load_settings(account)["question_bank"]
+            return self.question_bank.test_provider(payload, zhs_bank=bank)
+        return self.question_bank.test_provider(payload)
+
+    def import_qb_provider_config_from_web(self, payload):
+        with self.__dict__.setdefault("_web_settings_transaction_lock", threading.RLock()):
+            result = self._get_web_settings_service().import_provider_config(payload)
+            if result.get("ok"):
+                self._sync_saved_question_bank_settings(result)
+            return result
 
     def _get_question_bank_action_service(self):
         service = getattr(self, "_question_bank_action_service", None)
@@ -1729,6 +1764,43 @@ class UnifiedLauncher:
         except Exception as e:
             self.log_system(f"同步Yatori题库URL失败: {e}")
 
+    def _sync_yatori_ai_settings(self):
+        ai = self.get_question_bank_ai_config()
+        if ai is None:
+            return
+        provider = ai["type"].upper()
+        if provider == "CUSTOM":
+            provider = "OTHER"
+        if provider not in {"OPENAI", "DEEPSEEK", "OTHER", "SILICON", "CHATGLM", "TONGYI", "XINGHUO", "DOUBAO", "HUNYUAN"}:
+            provider = "OPENAI"
+        url = urlsplit(ai["url"])
+        path = url.path.rstrip("/")
+        if path.endswith("/v1"):
+            url = url._replace(path=f"{path}/chat/completions")
+        fields = {"aiType": provider, "aiUrl": urlunsplit(url), "model": ai["model"], "API_KEY": ai["api_key"]}
+        config = self._load_yatori_config_data()
+        setting = config.setdefault("setting", {})
+        current = setting.get("aiSetting") or {}
+        merged = {**current, **fields}
+        if current != merged:
+            setting["aiSetting"] = merged
+            self._save_yatori_config_data(config)
+            self.log_system(f"Yatori 已应用题库 AI（{provider}）")
+        return True
+
+    def _sync_zhs_runtime_settings(self):
+        service = self._get_zhs_service()
+        providers = self.get_question_bank_provider_config()
+        try:
+            ai = self.get_question_bank_ai_config()
+            if ai:
+                service.apply_question_bank_ai(ai)
+        finally:
+            service.apply_question_bank_yanxi({
+                "enabled": providers["yanxi_enabled"], "token": providers["yanxi_token"],
+                "url": providers["yanxi_url"], "info_url": providers["yanxi_info_url"],
+            })
+
     def get_question_bank_url(self):
         """获取题库服务器 URL（供 Autovisor 使用）"""
         return self.question_bank.get_query_url()
@@ -1822,6 +1894,21 @@ class UnifiedLauncher:
             confirmation_token
         )
 
+    def install_yatori_rollback_async(self, confirmation_token):
+        return self.update_controller.install_yatori_rollback_confirmed_async(confirmation_token)
+
+    def _stop_core_for_rollback(self, core):
+        with self._runtime_lock:
+            process = self.processes.get(core)
+            if not self.stop_script(core):
+                return False
+        if process is not None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                return False
+        return True
+
     def check_autovisor_update_async(self):
         return self.update_controller.check_autovisor_async()
 
@@ -1853,6 +1940,9 @@ class UnifiedLauncher:
     def show_update_dialog(self):
         """Check Yatori updates and return Web confirmation dialog data."""
         return self.update_controller.prepare_yatori_update_confirmation()
+
+    def show_yatori_rollback_dialog(self):
+        return self.update_controller.prepare_yatori_rollback_confirmation()
 
     def handle_manual_check_result(self, result):
         return self.update_controller.handle_explicit_yatori_result(result)

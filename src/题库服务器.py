@@ -9,6 +9,7 @@ API:
   POST /api/clear_cache — 清除缓存
 """
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -17,10 +18,21 @@ import threading
 import time
 import urllib.request
 from urllib.parse import urlparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import socketserver
 from difflib import SequenceMatcher
+
+if __package__:
+    from .question_bank_providers import (
+        PROVIDERS, QUERY_PROVIDERS, load_provider_settings, mask_provider_settings,
+        normalize_question_type,
+    )
+else:
+    from question_bank_providers import (
+        PROVIDERS, QUERY_PROVIDERS, load_provider_settings, mask_provider_settings,
+        normalize_question_type,
+    )
 
 # GBK 终端保护：替换 sys.stdout 防止 UnicodeEncodeError
 if sys.stdout and hasattr(sys.stdout, 'encoding') and sys.stdout.encoding and sys.stdout.encoding.upper() == 'GBK':
@@ -758,6 +770,73 @@ def _deduplicate_results(results, existing_ids=None):
 _remote_zerror_url = os.environ.get("QB_REMOTE_URL", "").strip()
 _remote_admin_token = os.environ.get("QB_REMOTE_TOKEN", "").strip()
 _REMOTE_TIMEOUT = 8
+_THIRD_PARTY_BUDGET = 15
+_third_party_config = load_provider_settings({})
+_third_party_workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="qb-provider")
+_third_party_slots = threading.BoundedSemaphore(8)
+_logger = logging.getLogger(__name__)
+
+
+def configure_third_party(config: dict):
+    global _third_party_config
+    # Replace the snapshot so each request sees one consistent configuration.
+    _third_party_config = load_provider_settings(config)
+
+
+def get_third_party_config(mask=True):
+    settings = _third_party_config
+    if mask:
+        return mask_provider_settings(settings)
+    return dict(settings, third_party_order=list(settings["third_party_order"]))
+
+
+def _try_third_party_providers(config, order, title, options, qtype, deadline):
+    for provider in order:
+        token = config[f"{provider}_token"]
+        if not config[f"{provider}_enabled"] or not token:
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result = QUERY_PROVIDERS[provider](
+                title, options, qtype, token=token, url=config[f"{provider}_url"],
+                timeout=min(config["third_party_timeout"], remaining),
+            )
+        except Exception as exc:
+            _logger.warning("第三方题库 %s 查询失败（%s）", provider, type(exc).__name__)
+            continue
+        if result:
+            return provider, result
+    return None
+
+
+def _call_third_party(title, options, qtype):
+    config = _third_party_config
+    if not config["third_party_enabled"]:
+        return None
+    order = tuple(dict.fromkeys([*config["third_party_order"], *PROVIDERS]))
+    if not any(config[f"{provider}_enabled"] and config[f"{provider}_token"] for provider in order):
+        return None
+    if not _third_party_slots.acquire(blocking=False):
+        _logger.warning("第三方题库当前请求过多，继续使用后备查询")
+        return None
+    deadline = time.monotonic() + _THIRD_PARTY_BUDGET
+    try:
+        future = _third_party_workers.submit(
+            _try_third_party_providers, config, order, title, options, qtype, deadline,
+        )
+    except RuntimeError:
+        _third_party_slots.release()
+        _logger.warning("第三方题库工作线程不可用")
+        return None
+    future.add_done_callback(lambda _: _third_party_slots.release())
+    try:
+        return future.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        future.cancel()
+        _logger.warning("第三方题库查询达到总超时限制")
+        return None
 
 
 def configure_remote_zerror(url="", admin_token=""):
@@ -1080,6 +1159,20 @@ class QuestionBankHandler(BaseHTTPRequestHandler):
             "type": params.get("type", [None])[0],
         }
 
+    def _send_query_success(self, data_list, query_type, message=None):
+        answer = str(data_list[0].get("answer") or "") if data_list else ""
+        answers = [part.strip() for part in answer.split("###") if part.strip()]
+        if normalize_question_type(query_type) == "judgement" and answers:
+            # Keep the original answer in data. Yatori may display either label.
+            for aliases in (("对", "正确"), ("错", "错误")):
+                if answers[0] in aliases:
+                    answers = [answers[0], next(alias for alias in aliases if alias != answers[0])]
+                    break
+        payload = {"success": True, "data": data_list, "answers": answers}
+        if message:
+            payload["message"] = message
+        self._send_json(payload)
+
     def _handle_query(self, is_get=False, data=None):
         try:
             if is_get:
@@ -1088,9 +1181,12 @@ class QuestionBankHandler(BaseHTTPRequestHandler):
                 options = params.get("options")
                 query_type = params.get("type")
             else:
-                title = data.get("title", "") if data else ""
-                options = data.get("options")
-                query_type = data.get("query_type") or data.get("type")
+                raw = data if isinstance(data, dict) else {}
+                title = raw.get("title") or raw.get("content") or raw.get("question") or ""
+                options = raw.get("options")
+                if isinstance(options, list):
+                    options = "\n".join(str(option) for option in options)
+                query_type = raw.get("query_type") or raw.get("type")
 
             if not title:
                 self._send_json({"success": False, "message": "title 不能为空"}, 400)
@@ -1107,7 +1203,7 @@ class QuestionBankHandler(BaseHTTPRequestHandler):
                     "is_pending_correction": r[4],
                     "source": "zerror",
                 } for r in zerror_results]
-                self._send_json({"success": True, "data": data_list})
+                self._send_query_success(data_list, query_type)
                 return
 
             # 1. 本地缓存查询
@@ -1121,48 +1217,56 @@ class QuestionBankHandler(BaseHTTPRequestHandler):
                     "is_ai": r[3],
                     "is_pending_correction": r[4],
                 } for r in results]
-                self._send_json({"success": True, "data": data_list})
+                self._send_query_success(data_list, query_type)
                 return
 
-             # 1. 远程 ZError 题库查询
+            # 2. 第三方题库查询
+            third_party_hit = _call_third_party(title, options, query_type)
+            if third_party_hit:
+                provider, result = third_party_hit
+                if _auto_save:
+                    try:
+                        insert_answer(title, result["answer"], options, query_type, is_ai=result["is_ai"])
+                    except Exception as exc:
+                        _logger.warning("第三方题库 %s 缓存写入失败（%s）", provider, type(exc).__name__)
+                self._send_query_success([{
+                    "id": 0,
+                    "question": title,
+                    **result,
+                    "is_pending_correction": False,
+                    "source": provider,
+                }], query_type)
+                return
+
+            # 3. 自建远程 ZError 题库查询
             remote_answer, remote_is_ai = _call_remote_zerror(title, options)
             if remote_answer:
                 if _auto_save:
                     insert_answer(title, remote_answer, options, query_type, is_ai=remote_is_ai)
-                self._send_json({
-                    "success": True,
-                    "data": [{
-                        "id": 0,
-                        "question": title,
-                        "answer": remote_answer,
-                        "is_ai": remote_is_ai,
-                        "is_pending_correction": False,
-                        "source": "remote_zerror",
-                    }]
-                })
+                self._send_query_success([{
+                    "id": 0,
+                    "question": title,
+                    "answer": remote_answer,
+                    "is_ai": remote_is_ai,
+                    "is_pending_correction": False,
+                    "source": "remote_zerror",
+                }], query_type)
                 return
 
-            # 2. AI 兜底
+            # 4. AI 兜底
             ai_answer = _call_ai(title, options, query_type)
             if ai_answer:
                 if _auto_save:
                     insert_answer(title, ai_answer, options, query_type, is_ai=True)
-                self._send_json({
-                    "success": True,
-                    "data": [{
-                        "id": 0,
-                        "question": title,
-                        "answer": ai_answer,
-                        "is_ai": True,
-                        "is_pending_correction": False,
-                    }]
-                })
+                self._send_query_success([{
+                    "id": 0,
+                    "question": title,
+                    "answer": ai_answer,
+                    "is_ai": True,
+                    "is_pending_correction": False,
+                }], query_type)
             else:
-                self._send_json({
-                    "success": True,
-                    "data": [],
-                    "message": "未找到匹配结果"
-                })
+                self._send_query_success([], query_type, "未找到匹配结果")
         except Exception as e:
             try:
                 self._send_json({"success": False, "message": f"查询异常: {e}"}, 500)
@@ -1309,7 +1413,7 @@ class QuestionBankServer:
             conn.close()
             stats["total"] = total
             stats["ai_cached"] = ai_count
-            stats["local"] = total - ai_count  # 非AI手动录入的本地题数
+            stats["local"] = total - ai_count  # 非 AI 的本地缓存题数
         except Exception:
             pass
 

@@ -3,8 +3,26 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
 from collections.abc import Iterable
+
+
+def external_yatori_path(base_dir):
+    """Return this workspace's separate Windows installation directory."""
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if os.name != "nt" or not local_appdata:
+        return None
+    identity = os.path.normcase(os.path.realpath(base_dir)).encode("utf-8")
+    workspace = hashlib.sha256(identity).hexdigest()[:16]
+    return os.path.join(local_appdata, "Programs", "ShuakeToolkit", workspace, "Yatori")
+
+
+def managed_yatori_path(base_dir):
+    external = external_yatori_path(base_dir)
+    if external and os.path.isdir(external):
+        return external
+    return os.path.join(base_dir, "Yatori")
 
 
 class CoreRuntimeLocator:
@@ -66,6 +84,9 @@ class CoreRuntimeLocator:
         )
 
     def find_yatori_path(self):
+        managed = managed_yatori_path(self.base_dir)
+        if managed != os.path.join(self.base_dir, "Yatori"):
+            return managed
         return self.find_runtime_path(
             "Yatori",
             [

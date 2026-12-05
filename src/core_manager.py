@@ -31,6 +31,11 @@ try:
 except ImportError:  # pragma: no cover - direct maintenance execution
     from source_probe import collect_probes
 
+try:
+    from .core_runtime_locator import managed_yatori_path
+except ImportError:  # pragma: no cover - direct maintenance execution
+    from core_runtime_locator import managed_yatori_path
+
 
 class CoreManager:
     """核心管理器 - 支持 GitHub 加速代理"""
@@ -67,6 +72,12 @@ class CoreManager:
     
     # GitHub API 配置
     YATORI_REPO = "Yatori-Dev/yatori-go-console"
+    YATORI_ROLLBACK_TARGET = "v2.6.2-beta.14"
+    YATORI_ROLLBACK_PINS = {
+        "asset_name": "yatori-go-console.v2.6.2-beta.14-windows-amd64-release.zip",
+        "asset_size": 125912425,
+        "sha256": "127e3b97fc092cd6d37ed5dd6dfe27e2471b32bc87b4b4e62be09d24b96bd90a",
+    }
     YATORI_API_URL = f"https://api.github.com/repos/{YATORI_REPO}/releases/latest"
     YATORI_RELEASES_API_URL = (
         f"https://api.github.com/repos/{YATORI_REPO}/releases?per_page=20"
@@ -125,7 +136,7 @@ class CoreManager:
     def __init__(self, base_dir, log_callback=None):
         self.base_dir = base_dir
         self.log_callback = log_callback
-        self.yatori_path = os.path.join(base_dir, "Yatori")
+        self.yatori_path = managed_yatori_path(base_dir)
         self.autovisor_path = os.path.join(base_dir, "Autovisor")
         
         # 创建目录
@@ -361,6 +372,37 @@ class CoreManager:
         if last_error is not None:
             raise last_error
         raise RuntimeError("没有可用的 GitHub API 查询通道")
+
+    def get_yatori_release_by_tag(self, tag):
+        if tag != self.YATORI_ROLLBACK_TARGET:
+            return None
+        pins = self.YATORI_ROLLBACK_PINS
+        name = pins["asset_name"]
+        digest = f"sha256:{pins['sha256']}"
+        download_url = f"https://github.com/{self.YATORI_REPO}/releases/download/{tag}/{name}"
+        try:
+            raw = self._fetch_github_api_json(
+                f"https://api.github.com/repos/{self.YATORI_REPO}/releases/tags/{tag}"
+            )
+        except Exception as exc:
+            self._log(f"目标版本元数据暂不可用（{type(exc).__name__}），使用固定校验值")
+            return {
+                "version": tag, "asset_name": name, "asset_size": pins["asset_size"],
+                "digest": digest, "download_url": download_url,
+                "published_at": "2026-10-26T16:10:44Z", "body": "",
+                "verification_source": "pinned-release-asset-digest",
+            }
+        release = self._parse_yatori_release(raw, log=False) if (
+            isinstance(raw, dict) and isinstance(raw.get("assets"), list)
+        ) else None
+        if (
+            not release or release["version"] != tag or release["asset_name"] != name
+            or release["asset_size"] != pins["asset_size"]
+            or self._normalize_sha256_digest(release["digest"]) != pins["sha256"]
+        ):
+            self._log("Yatori 回退资产元数据与固定校验值不符")
+            return None
+        return {**release, "digest": digest, "download_url": download_url}
 
     @staticmethod
     def _is_rate_limited(error):
@@ -1284,7 +1326,7 @@ class CoreManager:
         safe_version = self._safe_name(version)
         work_dir = tempfile.mkdtemp(
             prefix=f".yatori-update-{safe_version}-",
-            dir=self.base_dir,
+            dir=os.path.dirname(os.path.abspath(self.yatori_path)),
         )
         temp_zip = os.path.join(work_dir, "release.zip")
         temp_extract = os.path.join(work_dir, "extract")
